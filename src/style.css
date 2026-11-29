@@ -350,6 +350,10 @@ body {
   position: relative;
   z-index: 1;
 }
+#viewport canvas.ar-marker-canvas {
+  object-fit: cover;
+  object-position: center;
+}
 #viewport > video {
   position: absolute;
   inset: 0;

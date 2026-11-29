@@ -1208,7 +1208,8 @@ let arPlaced = false;
 let arStopping = false;
 let arOriginal: { parent: THREE.Object3D; pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 } | null = null;
 let arProjectionBase: THREE.Matrix4 | null = null;
-let arProjectionAspect = 1;
+let arCanvasW = 0;
+let arCanvasH = 0;
 
 async function hasWebXr(): Promise<boolean> {
   const xr = (navigator as any).xr;
@@ -1329,8 +1330,11 @@ async function startMarkerAr(): Promise<void> {
   arContext = context;
   await new Promise<void>((resolve) => context.init(() => resolve()));
   arProjectionBase = context.getProjectionMatrix().clone();
-  arProjectionAspect = detW / detH;
+  arCanvasW = detW;
+  arCanvasH = detH;
   applyArProjection();
+  renderer.setSize(detW, detH, false);
+  renderer.domElement.classList.add("ar-marker-canvas");
   camera.position.set(0, 0, 0);
   camera.quaternion.identity();
   camera.updateMatrixWorld();
@@ -1408,14 +1412,6 @@ async function startWebXr(): Promise<void> {
 function applyArProjection(): void {
   if (!arProjectionBase) return;
   camera.projectionMatrix.copy(arProjectionBase);
-  const w = viewport.clientWidth;
-  const h = viewport.clientHeight;
-  if (w && h) {
-    const viewAspect = w / h;
-    const e = camera.projectionMatrix.elements;
-    if (viewAspect > arProjectionAspect) e[5] *= viewAspect / arProjectionAspect;
-    else e[0] *= arProjectionAspect / viewAspect;
-  }
   camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
 }
 
@@ -1489,8 +1485,12 @@ async function stopAr(): Promise<void> {
     arHitTestSource = null;
     arPlaced = false;
     arProjectionBase = null;
+    arCanvasW = 0;
+    arCanvasH = 0;
+    renderer.domElement.classList.remove("ar-marker-canvas");
     renderer.xr.enabled = false;
     restoreArModel();
+    resize();
     btnAr.textContent = "Start AR";
     document.body.classList.remove("ar-active");
   } finally {
@@ -1740,14 +1740,13 @@ function resize(): void {
   const w = viewport.clientWidth;
   const h = viewport.clientHeight;
   if (!w || !h) return;
-  renderer.setSize(w, h, false);
+  if (arActive === "marker" && arCanvasW && arCanvasH) renderer.setSize(arCanvasW, arCanvasH, false);
+  else renderer.setSize(w, h, false);
   renderer.getDrawingBufferSize(outlineU.uRes.value);
   setOutlinePx();
   if (!arActive) {
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
-  } else if (arActive === "marker") {
-    applyArProjection();
   }
 }
 new ResizeObserver(resize).observe(viewport);
