@@ -1290,6 +1290,13 @@ async function startMarkerAr(): Promise<void> {
     }
   });
   const video = source.domElement as HTMLVideoElement;
+  if (!video.videoWidth) {
+    await new Promise<void>((resolve) => {
+      const done = () => resolve();
+      video.addEventListener("loadedmetadata", done, { once: true });
+      setTimeout(done, 1500);
+    });
+  }
   video.style.position = "absolute";
   video.style.inset = "0";
   video.style.width = "100%";
@@ -1298,17 +1305,31 @@ async function startMarkerAr(): Promise<void> {
   video.style.zIndex = "0";
   viewport.prepend(video);
 
+  const vw = video.videoWidth || cfg.w;
+  const vh = video.videoHeight || cfg.h;
+  const scale = Math.min(cfg.cw / vw, cfg.ch / vh);
+  const detW = Math.max(320, Math.round(vw * scale));
+  const detH = Math.max(240, Math.round(vh * scale));
+  const track = (video.srcObject as MediaStream | null)?.getVideoTracks()[0];
+  if (track) {
+    const caps = (track.getCapabilities?.() ?? {}) as any;
+    const advanced: any[] = [];
+    for (const key of ["focusMode", "exposureMode", "whiteBalanceMode"]) {
+      if (Array.isArray(caps[key]) && caps[key].includes("continuous")) advanced.push({ [key]: "continuous" });
+    }
+    if (advanced.length) void track.applyConstraints({ advanced } as any).catch(() => {});
+  }
   const context = new mod.ArToolkitContext({
     cameraParametersUrl: "/ar/camera_para.dat",
     detectionMode: "mono",
     maxDetectionRate: cfg.rate,
-    canvasWidth: cfg.cw,
-    canvasHeight: cfg.ch,
+    canvasWidth: detW,
+    canvasHeight: detH,
   });
   arContext = context;
   await new Promise<void>((resolve) => context.init(() => resolve()));
   arProjectionBase = context.getProjectionMatrix().clone();
-  arProjectionAspect = cfg.cw / cfg.ch;
+  arProjectionAspect = detW / detH;
   applyArProjection();
   camera.position.set(0, 0, 0);
   camera.quaternion.identity();
@@ -1319,7 +1340,12 @@ async function startMarkerAr(): Promise<void> {
   root.visible = false;
   scene.add(root);
   arMarkerRoot = root;
-  new mod.ArMarkerControls(context, root, { type: "pattern", patternUrl: "/ar/patt.hiro", size: 1 });
+  new mod.ArMarkerControls(context, root, {
+    type: "pattern",
+    patternUrl: "/ar/patt.hiro",
+    size: 1,
+    minConfidence: arSens.value === "high" ? 0.45 : arSens.value === "low" ? 0.65 : 0.55,
+  });
   root.add(currentModel);
   arActive = "marker";
   arStatus.textContent = "Marker mode: point the camera at the Hiro marker.";
