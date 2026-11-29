@@ -1422,8 +1422,8 @@ function layoutArMedia(): void {
   const h = viewport.clientHeight;
   if (!w || !h) return;
   const a = arCanvasW / arCanvasH;
-  const cw = w / h > a ? h * a : w;
-  const ch = w / h > a ? h : w / a;
+  const cw = w / h > a ? w : h * a;
+  const ch = w / h > a ? w / a : h;
   const left = (w - cw) / 2;
   const top = (h - ch) / 2;
   const canvas = renderer.domElement;
