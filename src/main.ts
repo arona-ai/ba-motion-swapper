@@ -1207,6 +1207,8 @@ let arHitTestSource: any = null;
 let arPlaced = false;
 let arStopping = false;
 let arOriginal: { parent: THREE.Object3D; pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 } | null = null;
+let arProjectionBase: THREE.Matrix4 | null = null;
+let arProjectionAspect = 1;
 
 async function hasWebXr(): Promise<boolean> {
   const xr = (navigator as any).xr;
@@ -1263,7 +1265,7 @@ async function startMarkerAr(): Promise<void> {
   takeModelForAr();
   const mod: any = await import("@ar-js-org/ar.js/three.js/build/ar-threex.mjs");
   const cfg = arSens.value === "high"
-    ? { w: 1280, h: 720, cw: 960, ch: 720, rate: 60 }
+    ? { w: 1280, h: 960, cw: 960, ch: 720, rate: 60 }
     : arSens.value === "low"
       ? { w: 640, h: 480, cw: 640, ch: 480, rate: 30 }
       : { w: 960, h: 720, cw: 800, ch: 600, rate: 60 };
@@ -1305,8 +1307,9 @@ async function startMarkerAr(): Promise<void> {
   });
   arContext = context;
   await new Promise<void>((resolve) => context.init(() => resolve()));
-  camera.projectionMatrix.copy(context.getProjectionMatrix());
-  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  arProjectionBase = context.getProjectionMatrix().clone();
+  arProjectionAspect = cfg.cw / cfg.ch;
+  applyArProjection();
   camera.position.set(0, 0, 0);
   camera.quaternion.identity();
   camera.updateMatrixWorld();
@@ -1374,6 +1377,20 @@ async function startWebXr(): Promise<void> {
   arStatus.textContent = "Move the phone to find a surface, then tap to place.";
   btnAr.textContent = "Stop AR";
   document.body.classList.add("ar-active");
+}
+
+function applyArProjection(): void {
+  if (!arProjectionBase) return;
+  camera.projectionMatrix.copy(arProjectionBase);
+  const w = viewport.clientWidth;
+  const h = viewport.clientHeight;
+  if (w && h) {
+    const viewAspect = w / h;
+    const e = camera.projectionMatrix.elements;
+    if (viewAspect > arProjectionAspect) e[5] *= viewAspect / arProjectionAspect;
+    else e[0] *= arProjectionAspect / viewAspect;
+  }
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
 }
 
 function updateArFrame(): void {
@@ -1445,6 +1462,7 @@ async function stopAr(): Promise<void> {
     }
     arHitTestSource = null;
     arPlaced = false;
+    arProjectionBase = null;
     renderer.xr.enabled = false;
     restoreArModel();
     btnAr.textContent = "Start AR";
@@ -1702,6 +1720,8 @@ function resize(): void {
   if (!arActive) {
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+  } else if (arActive === "marker") {
+    applyArProjection();
   }
 }
 new ResizeObserver(resize).observe(viewport);

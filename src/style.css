@@ -389,6 +389,9 @@ body.ar-active .stage-toolbar,
 body.ar-active .stage-footer {
   background: #0d1117aa;
 }
+body.ar-active #btn-reset {
+  display: none;
+}
 
 .stage-footer {
   display: flex;
