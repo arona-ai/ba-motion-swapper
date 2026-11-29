@@ -338,6 +338,7 @@ body {
   flex: 1;
   min-height: 0;
   position: relative;
+  overflow: hidden;
 }
 #viewport canvas {
   display: block;
@@ -351,8 +352,8 @@ body {
   z-index: 1;
 }
 #viewport canvas.ar-marker-canvas {
-  object-fit: cover;
-  object-position: center;
+  position: absolute;
+  z-index: 1;
 }
 #viewport > video {
   position: absolute;

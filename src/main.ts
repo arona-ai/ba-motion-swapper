@@ -1335,6 +1335,7 @@ async function startMarkerAr(): Promise<void> {
   applyArProjection();
   renderer.setSize(detW, detH, false);
   renderer.domElement.classList.add("ar-marker-canvas");
+  layoutArMedia();
   camera.position.set(0, 0, 0);
   camera.quaternion.identity();
   camera.updateMatrixWorld();
@@ -1415,6 +1416,41 @@ function applyArProjection(): void {
   camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
 }
 
+function layoutArMedia(): void {
+  if (!arCanvasW || !arCanvasH) return;
+  const w = viewport.clientWidth;
+  const h = viewport.clientHeight;
+  if (!w || !h) return;
+  const a = arCanvasW / arCanvasH;
+  const cw = w / h > a ? h * a : w;
+  const ch = w / h > a ? h : w / a;
+  const left = (w - cw) / 2;
+  const top = (h - ch) / 2;
+  const canvas = renderer.domElement;
+  canvas.style.position = "absolute";
+  canvas.style.width = cw + "px";
+  canvas.style.height = ch + "px";
+  canvas.style.left = left + "px";
+  canvas.style.top = top + "px";
+  const video = arSource?.domElement as HTMLVideoElement | undefined;
+  if (video) {
+    video.style.width = cw + "px";
+    video.style.height = ch + "px";
+    video.style.left = left + "px";
+    video.style.top = top + "px";
+    video.style.objectFit = "fill";
+  }
+}
+
+function resetArMedia(): void {
+  const canvas = renderer.domElement;
+  canvas.style.position = "";
+  canvas.style.width = "";
+  canvas.style.height = "";
+  canvas.style.left = "";
+  canvas.style.top = "";
+}
+
 function updateArFrame(): void {
   if (arActive === "marker" && arContext && arSource?.ready !== false) {
     arContext.update(arSource.domElement);
@@ -1488,6 +1524,7 @@ async function stopAr(): Promise<void> {
     arCanvasW = 0;
     arCanvasH = 0;
     renderer.domElement.classList.remove("ar-marker-canvas");
+    resetArMedia();
     renderer.xr.enabled = false;
     restoreArModel();
     resize();
@@ -1500,6 +1537,7 @@ async function stopAr(): Promise<void> {
 }
 
 btnAr.addEventListener("click", async () => {
+  closeDrawers();
   if (arActive) {
     await stopAr();
     return;
@@ -1740,8 +1778,10 @@ function resize(): void {
   const w = viewport.clientWidth;
   const h = viewport.clientHeight;
   if (!w || !h) return;
-  if (arActive === "marker" && arCanvasW && arCanvasH) renderer.setSize(arCanvasW, arCanvasH, false);
-  else renderer.setSize(w, h, false);
+  if (arActive === "marker" && arCanvasW && arCanvasH) {
+    renderer.setSize(arCanvasW, arCanvasH, false);
+    layoutArMedia();
+  } else renderer.setSize(w, h, false);
   renderer.getDrawingBufferSize(outlineU.uRes.value);
   setOutlinePx();
   if (!arActive) {
