@@ -1,0 +1,48 @@
+# Dependencies & build
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# Local env & SSL
+.env
+.env.*
+*.local
+*.pem
+*.key
+*.crt
+
+# Logs
+*.log
+logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local test & export artifacts
+tmp/
+tmp*/
+%cd%/
+.chrome-profile/
+.mcp_undo/
+check.py
+_*.py
+t*.py
+m.png
+*.webm
+*.mp4
+*.gif
+*.apng
+install.cmd
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BA Animation Mixer</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="gh-header">
+      <div class="gh-header-left">
+        <svg class="gh-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>
+        <span class="gh-repo-name">BA Animation Mixer</span>
+      </div>
+      <div class="gh-header-right">
+        <button id="btn-models" class="btn mobile-only">☰ Models</button>
+        <button id="btn-panel" class="btn mobile-only">⚙ Controls</button>
+      </div>
+    </header>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span>Models</span>
+          <span class="sidebar-count" id="model-count"></span>
+        </div>
+        <input id="model-search" class="search" type="search" placeholder="Filter models…" autocomplete="off" />
+        <div class="filetree" id="model-list"></div>
+        <div class="sidebar-foot">
+          <div class="hint">Click a model to load it as the target.</div>
+        </div>
+      </aside>
+
+      <main class="stage">
+        <div class="stage-toolbar">
+          <div class="crumbs" id="crumbs">Select a model</div>
+          <div class="toolbar-actions">
+            <button id="btn-reset" class="btn">Reset view</button>
+            <button id="btn-fullscreen" class="btn">Fullscreen</button>
+          </div>
+        </div>
+        <div id="viewport"></div>
+        <div id="loading" class="loading hidden">
+          <div class="spinner"></div>
+          <span id="loading-text">Loading model…</span>
+        </div>
+        <div class="stage-footer">
+          <span id="info">—</span>
+          <span id="fps">— fps</span>
+        </div>
+      </main>
+
+      <aside class="panel">
+        <section class="card">
+          <h3 class="card-title">Animation</h3>
+          <div class="field combo" id="source-combo">
+            <span>Source model</span>
+            <button type="button" id="source-btn" class="combo-btn">—</button>
+            <div id="source-pop" class="combo-pop hidden">
+              <input id="source-search" class="search" type="search" placeholder="Search…" autocomplete="off" />
+              <div id="source-list" class="combo-list"></div>
+            </div>
+            <select id="anim-source" hidden></select>
+          </div>
+          <label class="field">
+            <span>Clip</span>
+            <select id="anim-select"></select>
+          </label>
+          <div class="row">
+            <button id="btn-play" class="btn btn-primary" disabled>Play</button>
+            <button id="btn-stop" class="btn" disabled>Stop</button>
+          </div>
+          <label class="field">
+            <span>Speed <em id="speed-val">1.00×</em></span>
+            <input id="speed" type="range" min="0" max="2" step="0.05" value="1" />
+          </label>
+          <label class="field">
+            <span>Timeline <em id="time-val">0.00s</em></span>
+            <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" />
+          </label>
+          <label class="check">
+            <input id="loop" type="checkbox" checked />
+            <span>Loop</span>
+          </label>
+          <div id="auto-props" class="props"></div>
+        </section>
+
+        <section class="card" id="ar-card">
+          <h3 class="card-title">AR</h3>
+          <label class="field"><span>Mode</span>
+            <select id="ar-mode">
+              <option value="auto" selected>Auto (ARCore if available)</option>
+              <option value="webxr">WebXR / ARCore</option>
+              <option value="marker">Marker (no ARCore)</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <label class="field"><span>Marker sensitivity</span>
+            <select id="ar-sens">
+              <option value="low">Low / fast</option>
+              <option value="normal" selected>Normal</option>
+              <option value="high">High / small or far marker</option>
+            </select>
+          </label>
+          <button id="btn-ar" class="btn">Start AR</button>
+          <div id="ar-status" class="hint">Checking AR support…</div>
+          <a id="marker-link" class="btn" href="/ar/hiro.png" download="hiro-marker.png">Download Hiro marker</a>
+          <div class="hint">Marker mode: print the image, point the camera at it. No ARCore needed.</div>
+        </section>
+
+        <section class="card">
+          <h3 class="card-title">Lighting</h3>
+          <label class="field">
+            <span>Ambient <em id="ambient-val">1.90</em></span>
+            <input id="ambient" type="range" min="0" max="4" step="0.05" value="1.9" />
+          </label>
+          <label class="field">
+            <span>Key light <em id="key-val">1.20</em></span>
+            <input id="key" type="range" min="0" max="6" step="0.1" value="1.2" />
+          </label>
+          <label class="field"><span>Light azimuth <em id="mx-az-val">32°</em></span><input id="mx-az" type="range" min="0" max="360" step="1" value="32" /></label>
+          <label class="field"><span>Light elevation <em id="mx-el-val">48°</em></span><input id="mx-el" type="range" min="0" max="90" step="1" value="48" /></label>
+          <label class="field">
+            <span>Background</span>
+            <div class="bg-row">
+              <input id="bg" type="color" value="#0d1117" />
+              <button id="bg-upload" class="btn" type="button">Image…</button>
+              <button id="bg-clear" class="btn" type="button" title="Use color background">×</button>
+            </div>
+            <input id="bg-file" type="file" accept="image/*" hidden />
+            <label class="check"><input id="transparent" type="checkbox" /><span>Transparent background</span></label>
+            <div class="hint">GIF/APNG keep alpha. MP4 uses the background color.</div>
+          </label>
+          <label class="check">
+            <input id="grid" type="checkbox" checked />
+            <span>Ground grid</span>
+          </label>
+          <div class="hint">MX shader — adapted from <a href="https://github.com/kotonbu/ba-motion-swap" target="_blank" rel="noreferrer">kotonbu/ba-motion-swap</a> (mx-shaders.js).</div>
+          <label class="check"><input id="outline" type="checkbox" checked /><span>Outline</span></label>
+          <label class="field"><span>Outline width <em id="outline-w-val">1.0px</em></span><input id="outline-w" type="range" min="0.3" max="4" step="0.1" value="1" /></label>
+          <label class="check">
+            <input id="autorotate" type="checkbox" />
+            <span>Auto-rotate</span>
+          </label>
+        </section>
+
+        <section class="card" id="mx-card">
+          <h3 class="card-title">BA MX shader</h3>
+          <label class="field"><span>Shadow threshold <em id="mx-thresh-val">0.38</em></span><input id="mx-thresh" type="range" min="0" max="1" step="0.01" value="0.38" /></label>
+          <label class="field"><span>Rim strength <em id="mx-rim-val">0.55</em></span><input id="mx-rim" type="range" min="0" max="2" step="0.01" value="0.55" /></label>
+          <label class="field"><span>Hair specular <em id="mx-spec-val">0.18</em></span><input id="mx-spec" type="range" min="0" max="1" step="0.01" value="0.18" /></label>
+          <label class="field"><span>Ink width <em id="mx-outline-val">1.00</em></span><input id="mx-outline" type="range" min="0" max="3" step="0.05" value="1" /></label>
+          <label class="field"><span>Dither <em id="mx-dither-val">0.00</em></span><input id="mx-dither" type="range" min="0" max="1" step="0.01" value="0" /></label>
+        </section>
+
+        <section class="card">
+          <h3 class="card-title">Export</h3>
+          <label class="field"><span>Format</span>
+            <select id="export-format">
+              <option value="gif">GIF</option>
+              <option value="apng">APNG</option>
+              <option value="mp4">MP4</option>
+            </select>
+          </label>
+          <label class="field"><span>Duration <em id="export-duration-val">3.0s</em></span><input id="export-duration" type="range" min="1" max="10" step="0.5" value="3" /></label>
+          <label class="field"><span>FPS <em id="export-fps-val">30</em></span><input id="export-fps" type="range" min="1" max="60" step="1" value="30" /></label>
+          <progress id="export-progress" class="hidden" max="100" value="0"></progress>
+          <div id="export-status" class="hint"></div>
+          <button id="btn-export" class="btn" disabled>Export animation</button>
+        </section>
+      </aside>
+      <div id="mobile-backdrop" class="mobile-backdrop"></div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

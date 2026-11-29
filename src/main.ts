@@ -1,0 +1,1734 @@
+import * as THREE from "three";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import { catalog, loadCatalog, modelUrl, type ModelEntry } from "./catalog";
+import { captureRig, buildSwap, applySwap, resetRig, type Rig, type Swap } from "./swap";
+import { MX_DEFAULTS, mxUniforms, classifyPart, createMxMaterial, createMxOutlineMaterial, setMxLight } from "./mx";
+import { GIFEncoder, quantize, applyPalette } from "gifenc";
+import UPNG from "upng-js";
+import { Muxer, ArrayBufferTarget } from "mp4-muxer";
+
+function el<T extends HTMLElement = HTMLElement>(id: string): T {
+  const n = document.getElementById(id);
+  if (!n) throw new Error(`Missing #${id}`);
+  return n as T;
+}
+
+/* renderer / scene */
+const viewport = el("viewport");
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.toneMapping = THREE.NoToneMapping;
+viewport.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color("#0d1117");
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+camera.position.set(0, 1.2, 3);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const ambient = new THREE.AmbientLight(0xffffff, 1.9);
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.2);
+keyLight.position.set(3, 6, 4);
+const rimLight = new THREE.DirectionalLight(0x88aaff, 0.6);
+rimLight.position.set(-4, 3, -5);
+scene.add(ambient, keyLight, rimLight);
+const grid = new THREE.GridHelper(10, 10, 0x30363d, 0x21262d);
+scene.add(grid);
+
+/* state */
+const loader = new GLTFLoader();
+let currentModel: THREE.Object3D | null = null;
+let currentFile = "";
+let mixer: THREE.AnimationMixer | null = null;
+let ownClips: THREE.AnimationClip[] = [];
+let activeClips: THREE.AnimationClip[] = [];
+let currentAction: THREE.AnimationAction | null = null;
+const clipCache = new Map<string, THREE.AnimationClip[]>();
+const modelSize = new THREE.Vector3();
+const modelCenter = new THREE.Vector3();
+const modelBox = new THREE.Box3();
+type Prop = { obj: THREE.Mesh; off: boolean };
+type BorrowedMouth = { mesh: THREE.SkinnedMesh; src: THREE.Mesh; orig: THREE.Material; toon: THREE.Material; mx: THREE.Material };
+let targetRig: Rig | null = null;
+let donorRig: Rig | null = null;
+let swap: Swap | null = null;
+let donorMixer: THREE.AnimationMixer | null = null;
+let donorClips: THREE.AnimationClip[] = [];
+let targetEquip: THREE.Mesh[] = [];
+let donorProps: Prop[] = [];
+let targetMouths: THREE.Mesh[] = [];
+let donorMouths = new Map<string, THREE.Mesh>();
+let borrowedMouths: BorrowedMouth[] = [];
+let idleAction: THREE.AnimationAction | null = null;
+let wantedClip = "";
+let sourceScene: THREE.Group | null = null;
+
+const BODY_NAME = /body|face|hair|eyemouth|eyebrow|^mouth_|halo|_eye|_mesh$/i;
+const PROP_NAME = /weapon|prop|gun|bag|book|food|drink|icecream|item|shield|spanner|towel|dumbbell|bottle|machine|exo|armor|tray|tray|ball|bat|phone|bread/i;
+
+function isPropMesh(m: THREE.Mesh): boolean {
+  if (m.userData.isOutline || /^Mouth_/i.test(m.name)) return false;
+  for (let p: THREE.Object3D | null = m; p; p = p.parent) if (/halo/i.test(p.name)) return false;
+  const mats = (Array.isArray(m.material) ? m.material : [m.material]).map((x) => x.name).join(" ");
+  if (PROP_NAME.test(m.name) && !/body|face|hair/i.test(m.name)) return true;
+  return !BODY_NAME.test(m.name + " " + mats);
+}
+
+function resetSource(): void {
+  for (const b of borrowedMouths) {
+    b.mesh.removeFromParent();
+    b.orig.dispose();
+    b.toon.dispose();
+    b.mx.dispose();
+  }
+  borrowedMouths = [];
+  donorMouths.clear();
+  donorProps = [];
+  swap = null;
+  idleAction = null;
+  donorMixer?.stopAllAction();
+  donorMixer = null;
+  donorRig = null;
+  donorClips = [];
+  renderProps();
+  if (sourceScene && sourceScene !== currentModel) {
+    scene.remove(sourceScene);
+    disposeObject(sourceScene);
+  }
+  sourceScene = null;
+  for (const m of targetMouths) m.visible = true;
+  if (currentModel && targetRig) resetRig(targetRig);
+  syncTargetEquip();
+}
+
+function renderProps(): void {
+  const box = document.getElementById("auto-props");
+  if (!box) return;
+  box.innerHTML = "";
+  for (const p of donorProps) {
+    const lab = document.createElement("label");
+    lab.className = "check";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = !p.off;
+    cb.addEventListener("change", () => {
+      p.off = !cb.checked;
+      const clip = currentAction?.getClip();
+      p.obj.visible = !p.off && (!clip || propVisibleInClip(p, clip));
+    });
+    const sp = document.createElement("span");
+    sp.textContent = p.obj.name;
+    lab.append(cb, sp);
+    box.appendChild(lab);
+  }
+  if (box.childElementCount) {
+    const h = document.createElement("div");
+    h.className = "hint";
+    h.textContent = "Motion props (toggle):";
+    box.prepend(h);
+  }
+}
+/* dom */
+const modelList = el("model-list");
+modelList.textContent = "Loading model list…";
+const crumbs = el("crumbs");
+const loading = el("loading");
+const loadingText = el("loading-text");
+const info = el("info");
+const fpsEl = el("fps");
+const animSource = el<HTMLSelectElement>("anim-source");
+const animSelect = el<HTMLSelectElement>("anim-select");
+const btnPlay = el<HTMLButtonElement>("btn-play");
+const btnStop = el<HTMLButtonElement>("btn-stop");
+const btnReset = el<HTMLButtonElement>("btn-reset");
+const btnFullscreen = el<HTMLButtonElement>("btn-fullscreen");
+const btnExport = el<HTMLButtonElement>("btn-export");
+const exportFormat = el<HTMLSelectElement>("export-format");
+const exportDuration = el<HTMLInputElement>("export-duration");
+const exportDurationVal = el("export-duration-val");
+const exportFps = el<HTMLInputElement>("export-fps");
+const exportFpsVal = el("export-fps-val");
+const exportProgress = el<HTMLProgressElement>("export-progress");
+const exportStatus = el("export-status");
+const transparentBg = el<HTMLInputElement>("transparent");
+const bgFile = el<HTMLInputElement>("bg-file");
+const bgClear = el<HTMLButtonElement>("bg-clear");
+const bgUpload = el<HTMLButtonElement>("bg-upload");
+const speed = el<HTMLInputElement>("speed");
+const speedVal = el("speed-val");
+const scrub = el<HTMLInputElement>("scrub");
+const timeVal = el("time-val");
+const loopCheck = el<HTMLInputElement>("loop");
+const ambientSlider = el<HTMLInputElement>("ambient");
+const ambientVal = el("ambient-val");
+const keySlider = el<HTMLInputElement>("key");
+const keyVal = el("key-val");
+const bgColor = el<HTMLInputElement>("bg");
+const gridCheck = el<HTMLInputElement>("grid");
+const autoRotate = el<HTMLInputElement>("autorotate");
+const sidebarEl = document.querySelector<HTMLElement>(".sidebar");
+const panelEl = document.querySelector<HTMLElement>(".panel");
+const mobileBackdrop = el("mobile-backdrop");
+const btnModels = el<HTMLButtonElement>("btn-models");
+const btnPanel = el<HTMLButtonElement>("btn-panel");
+const arModeSel = el<HTMLSelectElement>("ar-mode");
+const btnAr = el<HTMLButtonElement>("btn-ar");
+const arStatus = el("ar-status");
+const arSens = el<HTMLSelectElement>("ar-sens");
+function closeDrawers(): void {
+  sidebarEl?.classList.remove("open");
+  panelEl?.classList.remove("open");
+  mobileBackdrop.classList.remove("show");
+}
+function openDrawer(which: "models" | "controls"): void {
+  const same = which === "models" ? sidebarEl?.classList.contains("open") : panelEl?.classList.contains("open");
+  closeDrawers();
+  if (same) return;
+  (which === "models" ? sidebarEl : panelEl)?.classList.add("open");
+  mobileBackdrop.classList.add("show");
+}
+
+/* build lists once the real catalog is fetched */
+const search = el<HTMLInputElement>("model-search");
+const sourceSearch = el<HTMLInputElement>("source-search");
+const sourceBtn = el<HTMLButtonElement>("source-btn");
+const sourcePop = el("source-pop");
+const sourceListEl = el("source-list");
+function syncSourceBtn(): void {
+  sourceBtn.textContent = catalog.find((x) => x.file === animSource.value)?.name ?? "—";
+}
+function renderSourceList(): void {
+  const f = sourceSearch.value.trim().toLowerCase();
+  sourceListEl.innerHTML = "";
+  for (const e of catalog) {
+    if (f && !e.file.toLowerCase().includes(f)) continue;
+    const d = document.createElement("div");
+    d.className = "combo-item" + (e.file === animSource.value ? " active" : "");
+    d.textContent = e.name;
+    d.dataset.file = e.file;
+    sourceListEl.appendChild(d);
+  }
+  if (!sourceListEl.childElementCount) sourceListEl.textContent = "No match";
+}
+function closeSource(): void {
+  sourcePop.classList.add("hidden");
+}
+function openSource(): void {
+  sourceSearch.value = "";
+  renderSourceList();
+  sourcePop.classList.remove("hidden");
+  sourceSearch.focus();
+  sourceListEl.querySelector(".active")?.scrollIntoView({ block: "center" });
+}
+function chooseSource(file: string): void {
+  closeSource();
+  if (file === animSource.value) return;
+  animSource.value = file;
+  syncSourceBtn();
+  animSource.dispatchEvent(new Event("change"));
+}
+sourceBtn.addEventListener("click", () => (sourcePop.classList.contains("hidden") ? openSource() : closeSource()));
+sourceSearch.addEventListener("input", renderSourceList);
+sourceSearch.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    const first = sourceListEl.querySelector<HTMLElement>(".combo-item");
+    if (first?.dataset.file) chooseSource(first.dataset.file);
+  } else if (ev.key === "Escape") closeSource();
+});
+sourceListEl.addEventListener("click", (ev) => {
+  const t = (ev.target as HTMLElement).closest<HTMLElement>(".combo-item");
+  if (t?.dataset.file) chooseSource(t.dataset.file);
+});
+document.addEventListener("pointerdown", (ev) => {
+  if (!sourcePop.classList.contains("hidden") && !(ev.target as HTMLElement).closest("#source-combo")) closeSource();
+});
+function buildUi(): void {
+  el("model-count").textContent = String(catalog.length);
+  animSource.innerHTML = "";
+  for (const e of catalog) {
+    const o = document.createElement("option");
+    o.value = e.file;
+    o.textContent = e.name;
+    animSource.appendChild(o);
+  }
+  syncSourceBtn();
+
+  modelList.innerHTML = "";
+  for (const entry of catalog) {
+    const item = document.createElement("div");
+    item.className = "tree-item";
+    item.dataset.file = entry.file;
+    item.title = entry.file;
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    const label = document.createElement("span");
+    label.textContent = entry.name;
+    item.append(dot, label);
+    item.addEventListener("click", () => {
+      document.querySelectorAll(".tree-item.active").forEach((n) => n.classList.remove("active"));
+      item.classList.add("active");
+      crumbs.textContent = entry.file;
+      closeDrawers();
+      if (arActive) {
+        void stopAr();
+        return;
+      }
+      loadTarget(entry);
+    });
+    modelList.appendChild(item);
+  }
+}
+search.addEventListener("input", () => {
+  const q = search.value.trim().toLowerCase();
+  modelList.querySelectorAll<HTMLElement>(".tree-item").forEach((n) => {
+    n.style.display = !q || (n.dataset.file ?? "").toLowerCase().includes(q) ? "" : "none";
+  });
+});
+void loadCatalog().then(buildUi);
+
+function setLoading(on: boolean, text?: string): void {
+  loading.classList.toggle("hidden", !on);
+  if (text) loadingText.textContent = text;
+}
+
+function disposeObject(root: THREE.Object3D): void {
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    m.geometry?.dispose();
+    const mats = Array.isArray(m.material) ? m.material : [m.material];
+    for (const mat of mats) {
+      for (const k of Object.keys(mat)) {
+        const v = (mat as unknown as Record<string, unknown>)[k];
+        if (v && (v as THREE.Texture).isTexture) (v as THREE.Texture).dispose();
+      }
+      mat.dispose();
+    }
+  });
+}
+
+/* target model */
+function loadTarget(entry: ModelEntry): void {
+  setLoading(true, `Loading ${entry.name}…`);
+  loader.load(
+    modelUrl(entry.file),
+    (gltf) => onTargetLoaded(gltf, entry.file),
+    (e) => {
+      if (e.total > 0)
+        loadingText.textContent = `Loading ${entry.name}… ${Math.round((e.loaded / e.total) * 100)}%`;
+    },
+    (err) => {
+      console.error(err);
+      setLoading(true, `Failed: ${entry.name}`);
+    },
+  );
+}
+
+/* every mouth shape is present at once; the active one is the mesh whose collapse morph is ~0 */
+function updateMouthVis(): void {
+  if (swap) {
+    for (const m of targetMouths) m.visible = false;
+    return;
+  }
+  for (const m of targetMouths) m.visible = (m.morphTargetInfluences?.[0] ?? 0) < 0.5;
+}
+function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationClip[] }, file: string): void {
+  const keepSource = currentModel ? animSource.value : "";
+  const keepClip = activeClips[Number(animSelect.value)]?.name ?? wantedClip;
+  if (currentModel) {
+    scene.remove(currentModel);
+    disposeObject(currentModel);
+  }
+  resetSource();
+  mixer?.stopAllAction();
+  mixer = null;
+  currentAction = null;
+  idleAction = null;
+
+  const model = gltf.scene;
+  model.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh) m.frustumCulled = false;
+  });
+  targetMouths = [];
+  model.traverse((o) => {
+    if ((o as THREE.Mesh).isMesh && /^Mouth_/i.test(o.name)) targetMouths.push(o as THREE.Mesh);
+  });
+  scene.add(model);
+  currentModel = model;
+  currentFile = file;
+  targetRig = captureRig(model);
+  mxUniforms.modelScale.value = Math.max(0.01, targetRig.height / 1.25);
+  targetEquip = [];
+  model.traverse((o) => {
+    if ((o as THREE.Mesh).isMesh && isPropMesh(o as THREE.Mesh)) targetEquip.push(o as THREE.Mesh);
+  });
+  applyShading(model);
+  setupSkirt(model);
+
+  modelBox.setFromObject(model).getSize(modelSize);
+  modelBox.getCenter(modelCenter);
+  placeGrid();
+  frameCamera();
+
+  mixer = new THREE.AnimationMixer(model);
+  ownClips = gltf.animations;
+  clipCache.set(file, ownClips);
+
+  wantedClip = keepClip;
+  syncTargetEquip();
+  if (keepSource && keepSource !== file) {
+    animSource.value = keepSource;
+    syncSourceBtn();
+    activeClips = ownClips;
+    loadClipsForFile(keepSource);
+  } else {
+    animSource.value = file;
+    syncSourceBtn();
+    activeClips = ownClips;
+    populateClips();
+  }
+  mixer.update(0);
+  updateMouthVis();
+  updateInfo();
+  btnExport.disabled = false;
+  setLoading(false);
+}
+
+function placeGrid(): void {
+  const span = Math.max(modelSize.x, modelSize.z, 1);
+  grid.scale.setScalar((span * 2.5) / 10);
+  grid.position.set(modelCenter.x, modelBox.min.y, modelCenter.z);
+  grid.visible = gridCheck.checked && !transparentBg.checked;
+}
+
+function frameCamera(): void {
+  const maxDim = Math.max(modelSize.y, 0.5);
+  const dist = maxDim * 1.8;
+  controls.target.copy(modelCenter);
+  camera.position.set(modelCenter.x + dist * 0.45, modelCenter.y + modelSize.y * 0.1, modelCenter.z + dist);
+  camera.near = Math.max(0.001, maxDim / 1000);
+  camera.far = maxDim * 100;
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+/* animation: play clips from any source model on the target skeleton */
+function populateClips(): void {
+  animSelect.innerHTML = "";
+  if (!activeClips.length) {
+    const o = document.createElement("option");
+    o.textContent = "(no clips)";
+    animSelect.appendChild(o);
+    animSelect.disabled = true;
+    btnPlay.disabled = true;
+    btnStop.disabled = true;
+    scrub.disabled = true;
+    return;
+  }
+  animSelect.disabled = false;
+  activeClips.forEach((c, i) => {
+    const o = document.createElement("option");
+    o.value = String(i);
+    o.textContent = c.name || `clip_${i}`;
+    animSelect.appendChild(o);
+  });
+  btnPlay.disabled = false;
+  btnStop.disabled = false;
+  scrub.disabled = false;
+  const pick = wantedClip ? activeClips.findIndex((c) => c.name === wantedClip) : -1;
+  const index = pick >= 0 ? pick : 0;
+  animSelect.value = String(index);
+  if (mixer) playClip(index);
+}
+
+function syncBorrowedMouths(): void {
+  for (const b of borrowedMouths) {
+    const w = b.src.morphTargetInfluences?.[0] ?? 1;
+    if (b.mesh.morphTargetInfluences) b.mesh.morphTargetInfluences[0] = w;
+    b.mesh.visible = w < 0.999;
+  }
+}
+
+/* Reuse the target's own mouth quad and swap in the donor's mouth textures, so the mouth
+   sits exactly on the target's face while following the donor's timing. */
+function buildBorrowedMouths(): void {
+  const quad = targetMouths[0] as THREE.SkinnedMesh | undefined;
+  if (!quad || !quad.isSkinnedMesh || !donorMouths.size) return;
+  for (const m of targetMouths) m.visible = false;
+  const base = ((quad.userData.orig ?? quad.material) as THREE.Material);
+  for (const [code, dm] of donorMouths) {
+    const srcMat = dm.material as THREE.MeshStandardMaterial;
+    const orig = base.clone() as THREE.MeshStandardMaterial;
+    orig.map = srcMat.map ?? null;
+    if (orig.color && srcMat.color) orig.color.copy(srcMat.color);
+    const toon = toonOf(orig);
+    const mx = createMxMaterial(orig, "eyemouth");
+    const mesh = new THREE.SkinnedMesh(quad.geometry, orig);
+    mesh.bind(quad.skeleton, quad.bindMatrix);
+    mesh.bindMode = quad.bindMode;
+    mesh.position.copy(quad.position);
+    mesh.quaternion.copy(quad.quaternion);
+    mesh.scale.copy(quad.scale);
+    mesh.morphTargetDictionary = quad.morphTargetDictionary;
+    mesh.morphTargetInfluences = [0];
+    mesh.name = "borrowed_Mouth_" + code;
+    mesh.renderOrder = 1;
+    mesh.frustumCulled = false;
+    quad.parent!.add(mesh);
+    borrowedMouths.push({ mesh, src: dm, orig, toon, mx });
+  }
+  setLook();
+}
+
+function playIdle(): void {
+  if (!mixer || !targetRig || !swap) return;
+  mixer.stopAllAction();
+  idleAction = null;
+  const own = ownClips.find((c) => /Cafe_Idle|Normal_Idle|Formation_Idle/i.test(c.name)) ?? ownClips[0];
+  if (!own) return;
+  const matched = new Set(swap.entries.filter((e) => e.src).map((e) => e.t.name));
+  const tracks = own.tracks.filter((t) => {
+    const { nodeName, propertyName } = THREE.PropertyBinding.parseTrackName(t.name);
+    return propertyName !== "morphTargetInfluences" && !matched.has(nodeName);
+  });
+  const clip = new THREE.AnimationClip("__idle", own.duration, tracks);
+  idleAction = mixer.clipAction(clip);
+  idleAction.play();
+}
+
+function playClip(index: number): void {
+  const src = activeClips[index];
+  if (!src) return;
+  wantedClip = src.name;
+  syncVariants(src);
+  syncDonorProps(src);
+  if (swap) {
+    if (!donorMixer) return;
+    const action = donorMixer.clipAction(src);
+    if (currentAction) currentAction.stop();
+    action.reset();
+    action.setEffectiveTimeScale(Number(speed.value));
+    action.setLoop(loopCheck.checked ? THREE.LoopRepeat : THREE.LoopOnce, loopCheck.checked ? Infinity : 1);
+    action.clampWhenFinished = !loopCheck.checked;
+    action.play();
+    currentAction = action;
+    if (targetRig) resetRig(targetRig);
+    playIdle();
+  } else {
+    if (!mixer) return;
+    if (idleAction) {
+      idleAction.stop();
+      idleAction = null;
+    }
+    const action = mixer.clipAction(src);
+    if (currentAction) currentAction.stop();
+    action.reset();
+    action.setEffectiveTimeScale(Number(speed.value));
+    action.setLoop(loopCheck.checked ? THREE.LoopRepeat : THREE.LoopOnce, loopCheck.checked ? Infinity : 1);
+    action.clampWhenFinished = !loopCheck.checked;
+    action.play();
+    currentAction = action;
+  }
+  resetSkirtState();
+  stepMixer(0);
+  btnPlay.textContent = "Pause";
+  updateInfo();
+}
+
+function loadClipsForFile(file: string): void {
+  if (file === currentFile) {
+    resetSource();
+    activeClips = ownClips;
+    syncTargetEquip();
+    populateClips();
+    updateInfo();
+    return;
+  }
+  setLoading(true, "Loading motion…");
+  loader.load(
+    modelUrl(file),
+    (gltf) => {
+      resetSource();
+      sourceScene = gltf.scene;
+      donorRig = captureRig(gltf.scene);
+      donorClips = gltf.animations;
+      donorMixer = new THREE.AnimationMixer(gltf.scene);
+      scene.add(gltf.scene);
+      if (arActive) gltf.scene.visible = false;
+      donorMouths.clear();
+      donorProps = [];
+      const propSet = new Set<THREE.Mesh>();
+      gltf.scene.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh) return;
+        if (/^Mouth_/i.test(m.name)) {
+          donorMouths.set(m.name.replace(/^Mouth_/i, ""), m);
+          return;
+        }
+        if (isPropMesh(m)) {
+          donorProps.push({ obj: m, off: false });
+          propSet.add(m);
+        }
+      });
+      gltf.scene.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.isMesh && !propSet.has(m)) m.visible = false;
+      });
+      swap = buildSwap(targetRig!, donorRig);
+      buildBorrowedMouths();
+      applyShading(gltf.scene);
+      for (const p of donorProps) p.obj.visible = !p.off;
+      syncTargetEquip();
+      renderProps();
+      activeClips = donorClips;
+      populateClips();
+      updateInfo();
+      setLoading(false);
+    },
+    undefined,
+    (err) => {
+      console.error(err);
+      setLoading(true, "Motion load failed");
+    },
+  );
+}
+/* ---- skirt physics: spring-bone inertia + outward leg-capsule collision after the mixer poses the rig ---- */
+interface SkirtChain {
+  bones: THREE.Bone[];
+  pos: THREE.Vector3[];
+  vel: THREE.Vector3[];
+  preQuat: THREE.Quaternion[];
+  outLocal: THREE.Vector3;
+  init: boolean;
+  hasPre: boolean;
+}
+interface SkirtLeg {
+  thigh: THREE.Bone;
+  calf: THREE.Bone;
+  foot: THREE.Bone;
+}
+let skirtChains: SkirtChain[] = [];
+let skirtLegs: SkirtLeg[] = [];
+let skirtPelvis: THREE.Bone | null = null;
+const _skUpLocal = new THREE.Vector3(0, 1, 0);
+const _skHead = new THREE.Vector3();
+const _skTail = new THREE.Vector3();
+const _skAnim = new THREE.Vector3();
+const _skSample = new THREE.Vector3();
+const _skClosest = new THREE.Vector3();
+const _skPush = new THREE.Vector3();
+const _skOut = new THREE.Vector3();
+const _skUp = new THREE.Vector3();
+const _skCenter = new THREE.Vector3();
+const _skDir = new THREE.Vector3();
+const _skTarget = new THREE.Vector3();
+const _skCur = new THREE.Vector3();
+const _skQ = new THREE.Quaternion();
+const _skPq = new THREE.Quaternion();
+const _skPpq = new THREE.Quaternion();
+const _skNw = new THREE.Quaternion();
+const _skPelvisQ = new THREE.Quaternion();
+const _skPelvisInvQ = new THREE.Quaternion();
+const _skCaps = Array.from({ length: 4 }, () => ({
+  a: new THREE.Vector3(),
+  b: new THREE.Vector3(),
+  r: 0,
+}));
+
+function setupSkirt(model: THREE.Object3D): void {
+  skirtChains = [];
+  skirtLegs = [];
+  skirtPelvis = null;
+  model.updateWorldMatrix(true, true);
+  const bones = new Map<string, THREE.Bone>();
+  model.traverse((o) => {
+    if ((o as THREE.Bone).isBone) bones.set(o.name, o as THREE.Bone);
+  });
+  const norm = (s: string) => s.toLowerCase().replace(/[\s_]+/g, "");
+  const find = (name: string): THREE.Bone | undefined => {
+    const target = norm(name);
+    for (const [n, b] of bones) if (norm(n) === target) return b;
+    return undefined;
+  };
+  skirtPelvis = find("Bip001 Pelvis") ?? find("Bip001") ?? null;
+  for (const s of ["L", "R"]) {
+    const thigh = find(`Bip001 ${s} Thigh`);
+    const calf = find(`Bip001 ${s} Calf`);
+    const foot = find(`Bip001 ${s} Foot`);
+    if (thigh && calf && foot) skirtLegs.push({ thigh, calf, foot });
+  }
+  const groups = new Map<string, { i: number; b: THREE.Bone }[]>();
+  for (const [name, b] of bones) {
+    const m = /^(.*skirt.*?)(\d+)$/i.exec(name);
+    if (!m) continue;
+    if (!groups.has(m[1])) groups.set(m[1], []);
+    groups.get(m[1])!.push({ i: parseInt(m[2], 10), b });
+  }
+  _skCenter.set(0, 0, 0);
+  let count = 0;
+  for (const arr of groups.values()) {
+    arr.sort((a, b) => a.i - b.i);
+    if (arr.length < 2) continue;
+    _skHead.setFromMatrixPosition(arr[0].b.matrixWorld);
+    _skCenter.add(_skHead);
+    count++;
+  }
+  if (count > 0) _skCenter.divideScalar(count);
+  if (skirtPelvis) {
+    skirtPelvis.getWorldQuaternion(_skPelvisInvQ).invert();
+    _skUpLocal.set(0, 1, 0).applyQuaternion(_skPelvisInvQ).normalize();
+  }
+  for (const arr of groups.values()) {
+    arr.sort((a, b) => a.i - b.i);
+    if (arr.length >= 2) {
+      const bs = arr.map((x) => x.b);
+      _skHead.setFromMatrixPosition(bs[1].matrixWorld);
+      _skOut.subVectors(_skHead, _skCenter);
+      _skOut.y = 0;
+      if (_skOut.lengthSq() < 1e-8) _skOut.setFromMatrixPosition(bs[0].matrixWorld).sub(_skCenter).setY(0);
+      if (_skOut.lengthSq() < 1e-8) _skOut.set(0, 0, 1);
+      _skOut.normalize();
+      if (skirtPelvis) _skOut.applyQuaternion(_skPelvisInvQ).normalize();
+      skirtChains.push({
+        bones: bs,
+        pos: bs.map(() => new THREE.Vector3()),
+        vel: bs.map(() => new THREE.Vector3()),
+        preQuat: bs.map((b) => b.quaternion.clone()),
+        outLocal: _skOut.clone(),
+        init: false,
+        hasPre: false,
+      });
+    }
+  }
+}
+
+function restoreSkirtPose(): void {
+  for (const c of skirtChains) {
+    if (!c.hasPre) continue;
+    for (let i = 0; i < c.bones.length; i++) c.bones[i].quaternion.copy(c.preQuat[i]);
+    c.hasPre = false;
+  }
+}
+
+function resetSkirtState(): void {
+  restoreSkirtPose();
+  for (const c of skirtChains) c.init = false;
+}
+
+const SKIRT_PHYSICS = false; /* simulated skirt flew around on fast clips; use the animated skirt */
+function stepMixer(dt: number): void {
+  restoreSkirtPose();
+  if (swap) {
+    donorMixer?.update(dt);
+    mixer?.update(dt);
+    applySwap(swap);
+    syncBorrowedMouths();
+  } else {
+    mixer?.update(dt);
+  }
+  updateMouthVis();
+  if (SKIRT_PHYSICS && swap) updateSkirtPhysics(currentAction?.paused ? 0 : dt);
+}
+
+function closestOnSegment(p: THREE.Vector3, a: THREE.Vector3, b: THREE.Vector3, out: THREE.Vector3): THREE.Vector3 {
+  const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+  const apx = p.x - a.x, apy = p.y - a.y, apz = p.z - a.z;
+  const len2 = abx * abx + aby * aby + abz * abz || 1e-8;
+  let t = (apx * abx + apy * aby + apz * abz) / len2;
+  t = t < 0 ? 0 : t > 1 ? 1 : t;
+  return out.set(a.x + abx * t, a.y + aby * t, a.z + abz * t);
+}
+
+function collideSegment(
+  head: THREE.Vector3,
+  tip: THREE.Vector3,
+  vel: THREE.Vector3,
+  len: number,
+  capCount: number,
+): void {
+  for (let pass = 0; pass < 3; pass++) {
+    let bestPen = 0;
+    for (const t of [0.25, 0.55, 0.8, 1]) {
+      _skSample.lerpVectors(head, tip, t);
+      for (let ci = 0; ci < capCount; ci++) {
+        const cap = _skCaps[ci];
+        closestOnSegment(_skSample, cap.a, cap.b, _skClosest);
+        const r = cap.r * 1.05;
+        const pen = r - _skSample.distanceTo(_skClosest);
+        if (pen > bestPen) { bestPen = pen; }
+      }
+    }
+    if (bestPen <= 0) break;
+    // always push in the chain's outward+slightly-down direction (safe, no flip)
+    _skPush.copy(_skOut).addScaledVector(_skUp, -0.1).normalize();
+    _skTarget.copy(tip).addScaledVector(_skPush, bestPen * 1.2).sub(head);
+    if (_skTarget.lengthSq() < 1e-10) break;
+    _skTarget.normalize();
+    // prevent flipping above waist
+    const dUp = _skTarget.dot(_skUp);
+    if (dUp > 0.4) _skTarget.addScaledVector(_skUp, 0.4 - dUp).normalize();
+    tip.copy(head).addScaledVector(_skTarget, len);
+    const vn = vel.dot(_skPush);
+    if (vn < 0) vel.addScaledVector(_skPush, -vn);
+  }
+}
+
+function updateSkirtPhysics(dt = 0): void {
+  if (!currentModel || !skirtChains.length || !skirtLegs.length) return;
+  // skip physics for gear/exo clips - their skirt was animated with exo bulk in mind
+  if (currentAction && clipUsesGear(currentAction.getClip())) return;
+  currentModel.updateWorldMatrix(true, true);
+  if (skirtPelvis) {
+    skirtPelvis.getWorldQuaternion(_skPelvisQ);
+    _skUp.copy(_skUpLocal).applyQuaternion(_skPelvisQ).normalize();
+  } else {
+    _skPelvisQ.identity();
+    _skUp.set(0, 1, 0);
+  }
+  let capCount = 0;
+  for (let li = 0; li < skirtLegs.length && capCount + 2 <= _skCaps.length; li++) {
+    const leg = skirtLegs[li];
+    const c0 = _skCaps[capCount++];
+    const c1 = _skCaps[capCount++];
+    c0.a.setFromMatrixPosition(leg.thigh.matrixWorld);
+    c0.b.setFromMatrixPosition(leg.calf.matrixWorld);
+    c0.r = c0.a.distanceTo(c0.b) * 0.44;
+    c1.a.copy(c0.b);
+    c1.b.setFromMatrixPosition(leg.foot.matrixWorld);
+    c1.r = c1.a.distanceTo(c1.b) * 0.34;
+  }
+  const simDt = dt > 0 && dt <= 0.1 ? dt : 0;
+  const substeps = simDt > 0.02 ? 2 : 1;
+  const h = simDt / substeps;
+  const stiffness = 200;
+  const damping = 40;
+  const gravity = -0.12;
+
+  for (const chain of skirtChains) {
+    const bs = chain.bones;
+    for (let i = 0; i < bs.length; i++) chain.preQuat[i].copy(bs[i].quaternion);
+    chain.hasPre = true;
+    const snap = !chain.init || simDt === 0;
+    _skOut.copy(chain.outLocal).applyQuaternion(_skPelvisQ).normalize();
+    for (let i = 0; i < bs.length; i++) {
+      const parent = bs[i];
+      parent.updateWorldMatrix(true, false);
+      _skHead.setFromMatrixPosition(parent.matrixWorld);
+      if (i + 1 < bs.length) {
+        bs[i + 1].updateWorldMatrix(true, false);
+        _skAnim.setFromMatrixPosition(bs[i + 1].matrixWorld);
+      } else {
+        bs[i - 1].updateWorldMatrix(true, false);
+        _skTail.setFromMatrixPosition(bs[i - 1].matrixWorld);
+        _skAnim.copy(_skHead).addScaledVector(_skDir.subVectors(_skHead, _skTail), 0.85);
+      }
+      _skCur.subVectors(_skAnim, _skHead);
+      const len = _skCur.length();
+      if (len < 1e-6) continue;
+
+      const tip = chain.pos[i];
+      const vel = chain.vel[i];
+      if (snap) {
+        tip.copy(_skAnim);
+        vel.set(0, 0, 0);
+      } else {
+        for (let s = 0; s < substeps; s++) {
+          const ax = (_skAnim.x - tip.x) * stiffness - vel.x * damping;
+          const ay = (_skAnim.y - tip.y) * stiffness - vel.y * damping + gravity;
+          const az = (_skAnim.z - tip.z) * stiffness - vel.z * damping;
+          vel.x += ax * h;
+          vel.y += ay * h;
+          vel.z += az * h;
+          tip.addScaledVector(vel, h);
+          _skDir.subVectors(tip, _skHead);
+          if (_skDir.lengthSq() > 1e-10) tip.copy(_skHead).addScaledVector(_skDir.normalize(), len);
+        }
+      }
+
+      collideSegment(_skHead, tip, vel, len, capCount);
+
+      _skDir.subVectors(tip, _skHead);
+      if (_skDir.lengthSq() < 1e-10) continue;
+      // clamp tip to max 25° from animated direction to prevent flip
+      _skCur.divideScalar(len); // animated unit dir
+      _skDir.normalize();       // simulated unit dir
+      const cosA = Math.max(-1, Math.min(1, _skCur.dot(_skDir)));
+      if (cosA < Math.cos(Math.PI * 25 / 180)) {
+        // slerp back toward animated dir
+        _skDir.lerpVectors(_skDir, _skCur, 1 - Math.cos(Math.PI * 25 / 180) / cosA).normalize();
+        tip.copy(_skHead).addScaledVector(_skDir, len);
+      }
+      _skQ.setFromUnitVectors(_skCur, _skDir);
+      parent.getWorldQuaternion(_skPq);
+      if (parent.parent) parent.parent.getWorldQuaternion(_skPpq);
+      else _skPpq.identity();
+      _skNw.copy(_skQ).multiply(_skPq);
+      parent.quaternion.copy(_skPpq.invert().multiply(_skNw)).normalize();
+      parent.updateWorldMatrix(false, true);
+    }
+    chain.init = true;
+  }
+}
+
+function updateInfo(): void {
+  if (!currentModel) {
+    info.textContent = "—";
+    return;
+  }
+  let meshes = 0;
+  let tris = 0;
+  let bones = 0;
+  currentModel.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh) {
+      meshes++;
+      const g = m.geometry;
+      const c = g.index ? g.index.count : g.attributes.position?.count ?? 0;
+      tris += c / 3;
+    }
+    if ((o as THREE.Bone).isBone) bones++;
+  });
+  const clip = activeClips[Number(animSelect.value)];
+  info.textContent = `${meshes} meshes · ${Math.round(tris).toLocaleString()} tris · ${bones} bones · ${activeClips.length} clips · ${clip?.name ?? "—"}`;
+}
+
+/* ---- shading: standard / simple toon / Blue Archive MX ---- */
+/* only the MX shader is supported; the old toon/standard selectors were removed */
+const outlineOn = el<HTMLInputElement>("outline");
+const outlineSlider = el<HTMLInputElement>("outline-w");
+const outlineVal = el("outline-w-val");
+
+
+const toonGrad = (() => {
+  const t = new THREE.DataTexture(new Uint8Array([150, 205, 255]), 3, 1, THREE.RedFormat);
+  t.minFilter = t.magFilter = THREE.NearestFilter;
+  t.needsUpdate = true;
+  return t;
+})();
+const FACE = /mouth|eye|brow|face|cheek|tear|blush|lash|pupil|iris|tongue|teeth|halo/i;
+const outlineU = { uPx: { value: 1 }, uRes: { value: new THREE.Vector2(1, 1) } };
+const outlineMat = new THREE.MeshBasicMaterial({ color: 0x1c2030, side: THREE.BackSide });
+outlineMat.onBeforeCompile = (sh) => {
+  sh.uniforms.uPx = outlineU.uPx;
+  sh.uniforms.uRes = outlineU.uRes;
+  sh.vertexShader =
+    "uniform float uPx;\nuniform vec2 uRes;\n" +
+    sh.vertexShader.replace(
+      "#include <project_vertex>",
+      "#include <project_vertex>\n" +
+        "vec3 oN = objectNormal;\n" +
+        "vec4 cN = projectionMatrix * vec4(normalize(normalMatrix * oN), 0.0);\n" +
+        "float cl = length(cN.xy);\n" +
+        "if (cl > 1e-5) gl_Position.xy += (cN.xy / cl) * (uPx * 2.0 / uRes) * gl_Position.w;",
+    );
+};
+function setOutlinePx(): void {
+  outlineU.uPx.value = Number(outlineSlider.value) * renderer.getPixelRatio();
+  outlineVal.textContent = Number(outlineSlider.value).toFixed(1) + "px";
+}
+
+const toonCache = new WeakMap<THREE.Material, THREE.Material>();
+function toonOf(m: THREE.Material): THREE.Material {
+  let t = toonCache.get(m);
+  if (t) return t;
+  const s = m as THREE.MeshStandardMaterial;
+  const unlit = (m as THREE.MeshBasicMaterial).isMeshBasicMaterial;
+  t = unlit
+    ? new THREE.MeshBasicMaterial({
+        map: s.map ?? null,
+        color: s.color?.clone() ?? 0xffffff,
+        transparent: s.transparent,
+        opacity: s.opacity,
+        alphaTest: s.alphaTest,
+        side: s.side,
+        depthWrite: s.depthWrite,
+      })
+    : new THREE.MeshToonMaterial({
+        map: s.map ?? null,
+        color: s.color?.clone() ?? 0xffffff,
+        gradientMap: toonGrad,
+        transparent: s.transparent,
+        opacity: s.opacity,
+        alphaTest: s.alphaTest,
+        side: s.side,
+        depthWrite: s.depthWrite,
+        vertexColors: s.vertexColors,
+      });
+  toonCache.set(m, t);
+  return t;
+}
+
+function applyShading(root: THREE.Object3D): void {
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || m.userData.isOutline) return;
+    m.userData.orig ??= m.material;
+    const orig = m.userData.orig as THREE.Material | THREE.Material[];
+    const first = Array.isArray(orig) ? orig[0] : orig;
+    const part = classifyPart(m, first, /^Mouth_/i.test(m.name), /halo/i.test(m.name));
+    m.userData.part = part;
+    if (Array.isArray(orig)) {
+      m.userData.toon = orig.map(toonOf);
+      m.userData.mx = orig.map((x) => createMxMaterial(x, part));
+    } else {
+      m.userData.toon = toonOf(orig);
+      m.userData.mx = createMxMaterial(orig, part);
+    }
+    const faceDetail = first.transparent || first.alphaTest > 0 || FACE.test((first.name ?? "") + " " + m.name);
+    let ol = m.children.find((c) => c.userData.isOutline) as THREE.Mesh | undefined;
+    if (!faceDetail && !ol) {
+      const sk = m as THREE.SkinnedMesh;
+      if (sk.isSkinnedMesh) {
+        const sm = new THREE.SkinnedMesh(m.geometry, outlineMat);
+        sm.bind(sk.skeleton, sk.bindMatrix);
+        ol = sm;
+      } else ol = new THREE.Mesh(m.geometry, outlineMat);
+      ol.userData.isOutline = true;
+      ol.userData.stdMat = outlineMat;
+      ol.userData.mxMat = createMxOutlineMaterial(m, first, part);
+      ol.frustumCulled = false;
+      m.add(ol);
+    }
+    if (ol) ol.userData.faceDetail = faceDetail;
+  });
+  setLook();
+}
+
+function setLook(): void {
+  renderer.toneMapping = THREE.NoToneMapping;
+  const showLine = outlineOn.checked;
+  for (const root of [currentModel, sourceScene]) {
+    if (!root) continue;
+    root.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh) return;
+      if (m.userData.isOutline) {
+        m.visible = showLine && !m.userData.faceDetail;
+        m.material = m.userData.mxMat as THREE.Material;
+        return;
+      }
+      if (!m.userData.orig) return;
+      m.material = m.userData.mx as THREE.Material | THREE.Material[];
+      if (/skirt/i.test(m.name)) {
+        (Array.isArray(m.material) ? m.material : [m.material]).forEach((mat) => {
+          mat.side = THREE.DoubleSide;
+        });
+      }
+    });
+  }
+  for (const b of borrowedMouths) b.mesh.material = b.mx;
+}
+
+/* MX live tuning */
+const mxState = { ...MX_DEFAULTS };
+function applyMxState(): void {
+  setMxLight(mxState.azimuth, mxState.elevation);
+  mxUniforms.shadowThreshold.value = mxState.shadowThreshold;
+  mxUniforms.lightSharpness.value = mxState.lightSharpness;
+  mxUniforms.rimStrength.value = mxState.rimStrength;
+  mxUniforms.hairSpec.value = mxState.hairSpec;
+  mxUniforms.outlineScale.value = mxState.outlineScale;
+  mxUniforms.dither.value = mxState.dither;
+  mxUniforms.grayBrightness.value = mxState.grayBrightness;
+}
+const mxBind: [string, string, keyof typeof mxState][] = [
+  ["mx-az", "mx-az-val", "azimuth"],
+  ["mx-el", "mx-el-val", "elevation"],
+  ["mx-thresh", "mx-thresh-val", "shadowThreshold"],
+  ["mx-rim", "mx-rim-val", "rimStrength"],
+  ["mx-spec", "mx-spec-val", "hairSpec"],
+  ["mx-outline", "mx-outline-val", "outlineScale"],
+  ["mx-dither", "mx-dither-val", "dither"],
+];
+for (const [id, valId, key] of mxBind) {
+  const inp = document.getElementById(id) as HTMLInputElement | null;
+  if (!inp) continue;
+  const out = document.getElementById(valId);
+  const sync = (): void => {
+    mxState[key] = Number(inp.value);
+    if (out) out.textContent = key === "elevation" || key === "azimuth" ? inp.value + "°" : Number(inp.value).toFixed(2);
+    applyMxState();
+  };
+  inp.addEventListener("input", sync);
+  sync();
+}
+applyMxState();
+outlineOn.addEventListener("change", setLook);
+outlineSlider.addEventListener("input", setOutlinePx);
+/* models ship two body variants (A = normal, B = worn under the exoskeleton); the game toggles them per clip */
+/* the game hides gear by scaling it to 0, so a clip only "uses" gear if that scale is above 0 */
+function clipUsesGear(clip: THREE.AnimationClip): boolean {
+  return clip.tracks.some((t) => /machine.*\.scale$/i.test(t.name) && t.values.some((v) => Math.abs(v) > 0.01));
+}
+/* donor props only show when the clip actually drives their bones (the game hides gear by scaling it to 0) */
+function propVisibleInClip(p: Prop, clip: THREE.AnimationClip): boolean {
+  const names = new Set<string>();
+  for (let o: THREE.Object3D | null = p.obj; o && o !== sourceScene; o = o.parent) names.add(o.name);
+  const sk = p.obj as THREE.SkinnedMesh;
+  if (sk.isSkinnedMesh) for (const b of sk.skeleton.bones) names.add(b.name);
+  const tr = clip.tracks.filter((t) => names.has(THREE.PropertyBinding.parseTrackName(t.name).nodeName));
+  if (!tr.length) return !/^cafe/i.test(clip.name);
+  const sc = tr.filter((t) => /\.scale$/.test(t.name));
+  return !(sc.length && sc.every((t) => t.values.every((v) => Math.abs(v) < 0.01)));
+}
+
+function syncDonorProps(clip: THREE.AnimationClip): void {
+  for (const p of donorProps) p.obj.visible = !p.off && propVisibleInClip(p, clip);
+}
+
+function syncVariants(clip: THREE.AnimationClip): void {
+  if (!currentModel) return;
+  const gear = clipUsesGear(clip);
+  currentModel.traverse((o) => {
+    if (!(o as THREE.Mesh).isMesh) return;
+    if (/_A_Body/i.test(o.name)) o.visible = !gear;
+    else if (/_B_Body/i.test(o.name)) o.visible = gear;
+  });
+}
+
+/* the target's own props are hidden while another model's animation drives it */
+function syncTargetEquip(): void {
+  for (const o of targetEquip) o.visible = !swap;
+}
+
+/* ui wiring */
+animSource.addEventListener("change", () => loadClipsForFile(animSource.value));
+animSelect.addEventListener("change", () => {
+  wantedClip = activeClips[Number(animSelect.value)]?.name ?? "";
+  playClip(Number(animSelect.value));
+  updateInfo();
+});
+btnPlay.addEventListener("click", () => {
+  if (!currentAction) return;
+  currentAction.paused = !currentAction.paused;
+  btnPlay.textContent = currentAction.paused ? "Play" : "Pause";
+});
+btnStop.addEventListener("click", () => {
+  if (!currentAction) return;
+  currentAction.reset();
+  currentAction.paused = true;
+  btnPlay.textContent = "Play";
+  scrub.value = "0";
+  timeVal.textContent = "0.00s";
+  stepMixer(0);
+});
+
+let scrubDragging = false;
+scrub.addEventListener("pointerdown", () => (scrubDragging = true));
+window.addEventListener("pointerup", () => (scrubDragging = false));
+scrub.addEventListener("input", () => {
+  if (!currentAction) return;
+  currentAction.time = Number(scrub.value) * currentAction.getClip().duration;
+  stepMixer(0);
+  timeVal.textContent = `${currentAction.time.toFixed(2)}s`;
+});
+speed.addEventListener("input", () => {
+  const v = Number(speed.value);
+  speedVal.textContent = `${v.toFixed(2)}×`;
+  if (currentAction) currentAction.setEffectiveTimeScale(v);
+});
+loopCheck.addEventListener("change", () => {
+  if (!currentAction) return;
+  currentAction.setLoop(loopCheck.checked ? THREE.LoopRepeat : THREE.LoopOnce, loopCheck.checked ? Infinity : 1);
+  currentAction.clampWhenFinished = !loopCheck.checked;
+});
+ambientSlider.addEventListener("input", () => {
+  ambient.intensity = Number(ambientSlider.value);
+  ambientVal.textContent = ambient.intensity.toFixed(2);
+});
+keySlider.addEventListener("input", () => {
+  keyLight.intensity = Number(keySlider.value);
+  keyVal.textContent = keyLight.intensity.toFixed(2);
+});
+let bgTex: THREE.Texture | null = null;
+function applyBackground(): void {
+  const transparent = transparentBg.checked;
+  if (transparent) {
+    scene.background = null;
+    renderer.setClearColor(0x000000, 0);
+  } else if (bgTex) {
+    scene.background = bgTex;
+    renderer.setClearAlpha(1);
+  } else {
+    scene.background = new THREE.Color(bgColor.value);
+    renderer.setClearAlpha(1);
+  }
+  grid.visible = gridCheck.checked && !transparent;
+  bgClear.disabled = !bgTex;
+}
+bgUpload.addEventListener("click", () => bgFile.click());
+bgColor.addEventListener("input", () => {
+  bgFile.value = "";
+  bgTex?.dispose();
+  bgTex = null;
+  applyBackground();
+});
+gridCheck.addEventListener("change", applyBackground);
+transparentBg.addEventListener("change", applyBackground);
+bgFile.addEventListener("change", () => {
+  const f = bgFile.files?.[0];
+  if (!f) return;
+  const url = URL.createObjectURL(f);
+  new THREE.TextureLoader().load(url, (tex) => {
+    tex.colorSpace = THREE.SRGBColorSpace;
+    bgTex?.dispose();
+    bgTex = tex;
+    transparentBg.checked = false;
+    applyBackground();
+    URL.revokeObjectURL(url);
+  });
+});
+bgClear.addEventListener("click", () => {
+  bgFile.value = "";
+  bgTex?.dispose();
+  bgTex = null;
+  applyBackground();
+});
+applyBackground();
+
+/* ---- AR: WebXR/ARCore when available, marker tracking as fallback ---- */
+type ArKind = "webxr" | "marker";
+let arActive: ArKind | null = null;
+let arSource: any = null;
+let arContext: any = null;
+let arMarkerRoot: THREE.Group | null = null;
+let arAnchor: THREE.Group | null = null;
+let arReticle: THREE.Mesh | null = null;
+let arSession: any = null;
+let arHitTestSource: any = null;
+let arPlaced = false;
+let arStopping = false;
+let arOriginal: { parent: THREE.Object3D; pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 } | null = null;
+
+async function hasWebXr(): Promise<boolean> {
+  const xr = (navigator as any).xr;
+  if (!xr) return false;
+  try {
+    return Boolean(await xr.isSessionSupported("immersive-ar"));
+  } catch {
+    return false;
+  }
+}
+
+async function refreshArStatus(): Promise<void> {
+  const ok = await hasWebXr();
+  if (arActive) return;
+  arStatus.textContent = ok
+    ? "ARCore/WebXR available. Auto uses it; marker is still available."
+    : "No ARCore/WebXR here — Auto uses marker mode. Print the Hiro marker below.";
+}
+
+function takeModelForAr(): void {
+  if (!currentModel) throw new Error("Load a model first");
+  arOriginal = {
+    parent: currentModel.parent ?? scene,
+    pos: currentModel.position.clone(),
+    quat: currentModel.quaternion.clone(),
+    scale: currentModel.scale.clone(),
+  };
+  currentModel.position.set(0, 0, 0);
+  currentModel.quaternion.identity();
+  currentModel.scale.setScalar(0.9 / Math.max(modelSize.y, 0.1));
+  if (sourceScene) sourceScene.visible = false;
+  scene.background = null;
+  renderer.setClearColor(0x000000, 0);
+  grid.visible = false;
+  controls.enabled = false;
+}
+
+function restoreArModel(): void {
+  if (currentModel && arOriginal) {
+    arOriginal.parent.add(currentModel);
+    currentModel.position.copy(arOriginal.pos);
+    currentModel.quaternion.copy(arOriginal.quat);
+    currentModel.scale.copy(arOriginal.scale);
+  }
+  arOriginal = null;
+  if (sourceScene) sourceScene.visible = true;
+  controls.enabled = true;
+  applyBackground();
+  if (currentModel) frameCamera();
+}
+
+async function startMarkerAr(): Promise<void> {
+  if (!currentModel) throw new Error("Load a model first");
+  takeModelForAr();
+  const mod: any = await import("@ar-js-org/ar.js/three.js/build/ar-threex.mjs");
+  const cfg = arSens.value === "high"
+    ? { w: 1280, h: 720, cw: 960, ch: 720, rate: 60 }
+    : arSens.value === "low"
+      ? { w: 640, h: 480, cw: 640, ch: 480, rate: 30 }
+      : { w: 960, h: 720, cw: 800, ch: 600, rate: 60 };
+  const source = new mod.ArToolkitSource({ sourceType: "webcam", sourceWidth: cfg.w, sourceHeight: cfg.h, displayWidth: cfg.w, displayHeight: cfg.h });
+  arSource = source;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Camera timeout")), 15000);
+    try {
+      source.init(
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        (err: unknown) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    } catch (e) {
+      clearTimeout(timer);
+      reject(e);
+    }
+  });
+  const video = source.domElement as HTMLVideoElement;
+  video.style.position = "absolute";
+  video.style.inset = "0";
+  video.style.width = "100%";
+  video.style.height = "100%";
+  video.style.objectFit = "cover";
+  video.style.zIndex = "0";
+  viewport.prepend(video);
+
+  const context = new mod.ArToolkitContext({
+    cameraParametersUrl: "/ar/camera_para.dat",
+    detectionMode: "mono",
+    maxDetectionRate: cfg.rate,
+    canvasWidth: cfg.cw,
+    canvasHeight: cfg.ch,
+  });
+  arContext = context;
+  await new Promise<void>((resolve) => context.init(() => resolve()));
+  camera.projectionMatrix.copy(context.getProjectionMatrix());
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+  camera.position.set(0, 0, 0);
+  camera.quaternion.identity();
+  camera.updateMatrixWorld();
+
+  const root = new THREE.Group();
+  root.matrixAutoUpdate = false;
+  root.visible = false;
+  scene.add(root);
+  arMarkerRoot = root;
+  new mod.ArMarkerControls(context, root, { type: "pattern", patternUrl: "/ar/patt.hiro", size: 1 });
+  root.add(currentModel);
+  arActive = "marker";
+  arStatus.textContent = "Marker mode: point the camera at the Hiro marker.";
+  btnAr.textContent = "Stop AR";
+  document.body.classList.add("ar-active");
+}
+
+async function startWebXr(): Promise<void> {
+  if (!currentModel) throw new Error("Load a model first");
+  takeModelForAr();
+  const xr = (navigator as any).xr;
+  const session = await xr.requestSession("immersive-ar", {
+    requiredFeatures: ["hit-test"],
+    optionalFeatures: ["dom-overlay"],
+    domOverlay: { root: document.body },
+  });
+  arSession = session;
+  session.addEventListener("end", () => {
+    arSession = null;
+    if (arActive === "webxr") void stopAr();
+  });
+  renderer.xr.enabled = true;
+  renderer.xr.setReferenceSpaceType("local-floor");
+  await renderer.xr.setSession(session);
+  const viewer = await session.requestReferenceSpace("viewer");
+  arHitTestSource = await session.requestHitTestSource({ space: viewer });
+
+  const anchor = new THREE.Group();
+  anchor.visible = false;
+  scene.add(anchor);
+  arAnchor = anchor;
+  anchor.add(currentModel);
+
+  const reticle = new THREE.Mesh(
+    new THREE.RingGeometry(0.08, 0.11, 32).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: 0x58a6ff, side: THREE.DoubleSide }),
+  );
+  reticle.matrixAutoUpdate = false;
+  reticle.visible = false;
+  scene.add(reticle);
+  arReticle = reticle;
+  arPlaced = false;
+
+  session.addEventListener("select", () => {
+    if (arReticle && arReticle.visible && arAnchor) {
+      arAnchor.position.setFromMatrixPosition(arReticle.matrix);
+      arAnchor.quaternion.setFromRotationMatrix(arReticle.matrix);
+      arAnchor.visible = true;
+      arPlaced = true;
+      arStatus.textContent = "Placed. Walk around to view the model.";
+    }
+  });
+
+  arActive = "webxr";
+  arStatus.textContent = "Move the phone to find a surface, then tap to place.";
+  btnAr.textContent = "Stop AR";
+  document.body.classList.add("ar-active");
+}
+
+function updateArFrame(): void {
+  if (arActive === "marker" && arContext && arSource?.ready !== false) {
+    arContext.update(arSource.domElement);
+  }
+  if (arActive === "webxr" && arHitTestSource && arReticle && !arPlaced) {
+    const frame = (renderer.xr as any).getFrame?.();
+    const refSpace = (renderer.xr as any).getReferenceSpace?.();
+    if (frame && refSpace) {
+      const hits = frame.getHitTestResults(arHitTestSource);
+      if (hits.length) {
+        const pose = hits[0].getPose(refSpace);
+        if (pose) {
+          arReticle.visible = true;
+          arReticle.matrix.fromArray(pose.transform.matrix);
+        }
+      } else {
+        arReticle.visible = false;
+      }
+    }
+  }
+}
+
+async function stopAr(): Promise<void> {
+  if (arStopping) return;
+  arStopping = true;
+  const kind = arActive;
+  arActive = null;
+  try {
+    if (kind === "webxr" && arSession) {
+      try {
+        await arSession.end();
+      } catch {
+        /* already ended */
+      }
+      arSession = null;
+    }
+    if (arSource) {
+      try {
+        const v = arSource.domElement as HTMLVideoElement;
+        v.pause();
+        (v.srcObject as MediaStream | null)?.getTracks().forEach((t) => t.stop());
+        v.remove();
+      } catch {
+        /* ignore */
+      }
+      arSource = null;
+    }
+    if (arContext) {
+      try {
+        arContext.dispose?.();
+      } catch {
+        /* ignore */
+      }
+      arContext = null;
+    }
+    if (arMarkerRoot) {
+      scene.remove(arMarkerRoot);
+      arMarkerRoot = null;
+    }
+    if (arAnchor) {
+      scene.remove(arAnchor);
+      arAnchor = null;
+    }
+    if (arReticle) {
+      scene.remove(arReticle);
+      arReticle = null;
+    }
+    arHitTestSource = null;
+    arPlaced = false;
+    renderer.xr.enabled = false;
+    restoreArModel();
+    btnAr.textContent = "Start AR";
+    document.body.classList.remove("ar-active");
+  } finally {
+    arStopping = false;
+    await refreshArStatus();
+  }
+}
+
+btnAr.addEventListener("click", async () => {
+  if (arActive) {
+    await stopAr();
+    return;
+  }
+  if (!currentModel) {
+    arStatus.textContent = "Load a model first.";
+    return;
+  }
+  btnAr.disabled = true;
+  try {
+    let mode = arModeSel.value;
+    if (mode === "off") {
+      arStatus.textContent = "AR is off.";
+      return;
+    }
+    if (mode === "auto") mode = (await hasWebXr()) ? "webxr" : "marker";
+    if (mode === "webxr" && !(await hasWebXr())) {
+      arStatus.textContent = "ARCore/WebXR unavailable — falling back to marker.";
+      mode = "marker";
+    }
+    if (mode === "marker") await startMarkerAr();
+    else await startWebXr();
+  } catch (e) {
+    console.error(e);
+    arStatus.textContent = "AR failed: " + ((e as Error).message || "unknown error");
+    await stopAr();
+  } finally {
+    btnAr.disabled = false;
+  }
+});
+arModeSel.addEventListener("change", () => void refreshArStatus());
+void refreshArStatus();
+
+autoRotate.addEventListener("change", () => {
+  controls.autoRotate = autoRotate.checked;
+  controls.autoRotateSpeed = 1.5;
+});
+btnReset.addEventListener("click", () => currentModel && frameCamera());
+btnFullscreen.addEventListener("click", () => {
+  if (document.fullscreenElement) void document.exitFullscreen();
+  else void viewport.requestFullscreen().catch(() => undefined);
+});
+btnModels.addEventListener("click", () => openDrawer("models"));
+btnPanel.addEventListener("click", () => openDrawer("controls"));
+mobileBackdrop.addEventListener("click", closeDrawers);
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeDrawers();
+});
+window.matchMedia("(max-width: 900px)").addEventListener("change", closeDrawers);
+
+/* export */
+function download(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/* ---- animated export: GIF / APNG / MP4 ---- */
+function wait(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, Math.max(0, ms)));
+}
+
+async function captureFrames(seconds: number, fps: number, onProgress: (p: number) => void): Promise<{ frames: ImageData[]; w: number; h: number }> {
+  const src = renderer.domElement;
+  const scale = Math.min(1, 1280 / Math.max(src.width, src.height));
+  const w = Math.max(2, Math.round(src.width * scale));
+  const h = Math.max(2, Math.round(src.height * scale));
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("2D canvas unavailable");
+  const frames: ImageData[] = [];
+  const total = Math.max(1, Math.round(seconds * fps));
+  const dt = 1000 / fps;
+  const start = performance.now();
+  if (currentAction?.paused) {
+    currentAction.paused = false;
+    btnPlay.textContent = "Pause";
+  }
+  for (let i = 0; i < total; i++) {
+    await wait(start + i * dt - performance.now());
+    renderer.render(scene, camera);
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(src, 0, 0, w, h);
+    frames.push(ctx.getImageData(0, 0, w, h));
+    onProgress(((i + 1) / total) * 80);
+  }
+  return { frames, w, h };
+}
+
+function encodeGif(frames: ImageData[], w: number, h: number, fps: number): Blob {
+  const gif = GIFEncoder();
+  let acc = 0;
+  for (const f of frames) {
+    acc += 1000 / fps;
+    const cs = Math.max(1, Math.round(acc / 10));
+    acc -= cs * 10;
+    const delay = cs * 10;
+    const rgba = f.data;
+    const pal = quantize(rgba, 255);
+    const idx = applyPalette(rgba, pal);
+    const palette = [[0, 0, 0], ...pal];
+    for (let p = 0; p < idx.length; p++) idx[p] = rgba[p * 4 + 3] < 16 ? 0 : idx[p] + 1;
+    gif.writeFrame(idx, w, h, { palette, delay, transparent: true, transparentIndex: 0, dispose: 2 });
+  }
+  gif.finish();
+  return new Blob([gif.bytes() as BlobPart], { type: "image/gif" });
+}
+
+function encodeApng(frames: ImageData[], w: number, h: number, fps: number): Blob {
+  const bufs = frames.map((f) => f.data.buffer as ArrayBuffer);
+  const delays = frames.map(() => Math.round(1000 / fps));
+  return new Blob([UPNG.encode(bufs, w, h, 0, delays)], { type: "image/apng" });
+}
+
+async function encodeMp4(frames: ImageData[], w: number, h: number, fps: number): Promise<Blob> {
+  if (typeof VideoEncoder === "undefined") throw new Error("MP4 export needs WebCodecs (Chrome/Edge).");
+  const W = w - (w % 2);
+  const H = h - (h % 2);
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext("2d");
+  const tmp = document.createElement("canvas");
+  tmp.width = W;
+  tmp.height = H;
+  const tctx = tmp.getContext("2d");
+  if (!ctx || !tctx) throw new Error("2D canvas unavailable");
+  const codecs: { webcodec: string; mux: "avc" | "vp9" | "av1" }[] = [
+    { webcodec: "avc1.42001f", mux: "avc" },
+    { webcodec: "vp09.00.10.08", mux: "vp9" },
+    { webcodec: "av01.0.04M.08", mux: "av1" },
+  ];
+  let lastErr: unknown = null;
+  for (const cdc of codecs) {
+    const config: VideoEncoderConfig = {
+      codec: cdc.webcodec,
+      width: W,
+      height: H,
+      bitrate: Math.max(2_000_000, W * H * 4),
+      framerate: fps,
+    };
+    const support = await VideoEncoder.isConfigSupported(config).catch(() => null);
+    if (!support?.supported) continue;
+    try {
+      const target = new ArrayBufferTarget();
+      const muxer = new Muxer({ target, video: { codec: cdc.mux, width: W, height: H }, fastStart: "in-memory" });
+      let encError: Error | null = null;
+      const enc = new VideoEncoder({
+        output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+        error: (e) => (encError = e as Error),
+      });
+      enc.configure(config);
+      for (let i = 0; i < frames.length; i++) {
+        tctx.putImageData(frames[i], 0, 0);
+        ctx.fillStyle = bgColor.value;
+        ctx.fillRect(0, 0, W, H);
+        ctx.drawImage(tmp, 0, 0, W, H);
+        const vf = new VideoFrame(c, { timestamp: Math.round((i * 1e6) / fps), duration: Math.round(1e6 / fps) });
+        enc.encode(vf, { keyFrame: i % fps === 0 });
+        vf.close();
+      }
+      await enc.flush();
+      enc.close();
+      if (encError) throw encError;
+      muxer.finalize();
+      return new Blob([target.buffer], { type: "video/mp4" });
+    } catch (e) {
+      lastErr = e;
+      console.warn("MP4 codec failed:", cdc.webcodec, e);
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("No MP4 codec supported by this browser");
+}
+
+let exporting = false;
+btnExport.addEventListener("click", async () => {
+  if (exporting) return;
+  exporting = true;
+  btnExport.disabled = true;
+  const label = btnExport.textContent;
+  btnExport.textContent = "Exporting…";
+  exportProgress.classList.remove("hidden");
+  exportProgress.value = 0;
+  exportStatus.textContent = "Capturing…";
+  try {
+    const fps = Number(exportFps.value);
+    const secs = Number(exportDuration.value);
+    const { frames, w, h } = await captureFrames(secs, fps, (p) => {
+      exportProgress.value = p;
+      exportStatus.textContent = "Capturing… " + Math.round(p) + "%";
+    });
+    exportStatus.textContent = "Encoding…";
+    exportProgress.value = 85;
+    const fmt = exportFormat.value;
+    let blob: Blob;
+    let ext: string;
+    if (fmt === "gif") {
+      blob = encodeGif(frames, w, h, fps);
+      ext = "gif";
+    } else if (fmt === "apng") {
+      blob = encodeApng(frames, w, h, fps);
+      ext = "apng";
+    } else {
+      blob = await encodeMp4(frames, w, h, fps);
+      ext = "mp4";
+    }
+    download(blob, "ba-animation-mixer." + ext);
+    exportProgress.value = 100;
+    exportStatus.textContent = "Done";
+  } catch (e) {
+    console.error(e);
+    exportStatus.textContent = "Export failed: " + (e as Error).message;
+    alert("Export failed: " + (e as Error).message);
+  } finally {
+    btnExport.textContent = label;
+    btnExport.disabled = false;
+    exporting = false;
+    setTimeout(() => {
+      exportProgress.classList.add("hidden");
+      exportStatus.textContent = "";
+    }, 2500);
+  }
+});
+exportDuration.addEventListener("input", () => {
+  exportDurationVal.textContent = Number(exportDuration.value).toFixed(1) + "s";
+});
+exportFps.addEventListener("input", () => {
+  exportFpsVal.textContent = exportFps.value;
+});
+
+/* resize (covers orientation / layout changes) */
+function resize(): void {
+  const w = viewport.clientWidth;
+  const h = viewport.clientHeight;
+  if (!w || !h) return;
+  renderer.setSize(w, h, false);
+  renderer.getDrawingBufferSize(outlineU.uRes.value);
+  setOutlinePx();
+  if (!arActive) {
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+}
+new ResizeObserver(resize).observe(viewport);
+window.addEventListener("orientationchange", () => setTimeout(resize, 100));
+resize();
+
+/* loop */
+const clock = new THREE.Clock();
+let acc = 0;
+let frames = 0;
+function animate(): void {
+  const dt = clock.getDelta();
+  stepMixer(dt);
+  if (!arActive) controls.update();
+  updateArFrame();
+  if (currentAction && !scrubDragging) {
+    const d = currentAction.getClip().duration;
+    scrub.value = String(d > 0 ? currentAction.time / d : 0);
+    timeVal.textContent = `${currentAction.time.toFixed(2)}s`;
+  }
+  acc += dt;
+  frames++;
+  if (acc >= 0.5) {
+    fpsEl.textContent = `${Math.round(frames / acc)} fps`;
+    acc = 0;
+    frames = 0;
+  }
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(animate);

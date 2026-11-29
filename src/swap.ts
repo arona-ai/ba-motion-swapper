@@ -1,0 +1,185 @@
+import * as THREE from "three";
+
+export interface BoneRest {
+  p: THREE.Vector3;
+  q: THREE.Quaternion;
+  s: THREE.Vector3;
+  wp: THREE.Vector3;
+  wq: THREE.Quaternion;
+  w: THREE.Matrix4;
+  pw: THREE.Matrix4;
+}
+
+export interface Rig {
+  root: THREE.Object3D;
+  bones: Map<string, THREE.Bone>;
+  rest: Map<string, BoneRest>;
+  head: THREE.Bone | null;
+  hips: THREE.Bone | null;
+  height: number;
+}
+
+export interface SwapEntry {
+  t: THREE.Bone;
+  src: THREE.Bone | null;
+  tr: BoneRest;
+  sr?: BoneRest;
+  delta?: THREE.Quaternion;
+  basis?: THREE.Matrix3;
+  hips?: boolean;
+}
+
+export interface Swap {
+  target: Rig;
+  donor: Rig;
+  ratio: number;
+  entries: SwapEntry[];
+}
+
+const EYE = /^(?:bip001)?(?:eye[lr][12]?|boneeyed[lr](?:01|02)?)$/;
+const norm = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+export function captureRig(root: THREE.Object3D): Rig {
+  root.updateMatrixWorld(true);
+  const bones = new Map<string, THREE.Bone>();
+  const rest = new Map<string, BoneRest>();
+  root.traverse((o) => {
+    const b = o as THREE.Bone;
+    if (!b.isBone || bones.has(b.name)) return;
+    bones.set(b.name, b);
+    rest.set(b.name, {
+      p: b.position.clone(),
+      q: b.quaternion.clone(),
+      s: b.scale.clone(),
+      wp: b.getWorldPosition(new THREE.Vector3()),
+      wq: b.getWorldQuaternion(new THREE.Quaternion()),
+      w: b.matrixWorld.clone(),
+      pw: b.parent ? b.parent.matrixWorld.clone() : new THREE.Matrix4(),
+    });
+  });
+  const head = bones.get("Bip001_Head") ?? null;
+  const feet = ["Bip001_L_Foot", "Bip001_R_Foot"].map((n) => bones.get(n)).filter(Boolean) as THREE.Bone[];
+  const floor = feet.length ? Math.min(...feet.map((f) => rest.get(f.name)!.wp.y)) : 0;
+  const height = head ? Math.max(0.01, rest.get(head.name)!.wp.y - floor) : 1;
+  return { root, bones, rest, head, hips: bones.get("Bip001_Pelvis") ?? null, height };
+}
+
+export function resetRig(rig: Rig): void {
+  for (const [name, r] of rig.rest) {
+    const b = rig.bones.get(name)!;
+    b.position.copy(r.p);
+    b.quaternion.copy(r.q);
+    b.scale.copy(r.s);
+  }
+  rig.root.updateMatrixWorld(true);
+}
+
+function isUnder(o: THREE.Object3D, anc: THREE.Object3D): boolean {
+  for (let a = o.parent; a; a = a.parent) if (a === anc) return true;
+  return false;
+}
+
+/* Maps an offset expressed in the donor's parent space into the target's parent space,
+   using a shared reference bone (hips or head) and a scale. */
+function positionBasis(tr: BoneRest, sr: BoneRest, tRef: THREE.Matrix4, sRef: THREE.Matrix4, s: THREE.Vector3): THREE.Matrix3 {
+  const m = tr.pw.clone().invert()
+    .multiply(tRef)
+    .multiply(new THREE.Matrix4().makeScale(s.x, s.y, s.z))
+    .multiply(sRef.clone().invert())
+    .multiply(sr.pw);
+  return new THREE.Matrix3().setFromMatrix4(m);
+}
+
+function eyeSize(rig: Rig, side: "l" | "r"): THREE.Vector3 | null {
+  if (!rig.head) return null;
+  const inv = rig.rest.get(rig.head.name)!.w.clone().invert();
+  const box = new THREE.Box3();
+  for (const [name, b] of rig.bones) {
+    const n = norm(name);
+    if (!EYE.test(n) || !new RegExp("eyed?" + side).test(n)) continue;
+    box.expandByPoint(rig.rest.get(b.name)!.wp.clone().applyMatrix4(inv));
+  }
+  return box.isEmpty() ? null : box.getSize(new THREE.Vector3());
+}
+
+export function buildSwap(target: Rig, donor: Rig): Swap {
+  const ratio = target.height / donor.height;
+  const tHips = target.hips ? target.rest.get(target.hips.name)! : null;
+  const sHips = donor.hips ? donor.rest.get(donor.hips.name)! : null;
+  const tHead = target.head ? target.rest.get(target.head.name)! : null;
+  const sHead = donor.head ? donor.rest.get(donor.head.name)! : null;
+  const eyeScale: Record<"l" | "r", THREE.Vector3> = {
+    l: new THREE.Vector3(1, 1, 1),
+    r: new THREE.Vector3(1, 1, 1),
+  };
+  for (const side of ["l", "r"] as const) {
+    const a = eyeSize(target, side);
+    const b = eyeSize(donor, side);
+    if (!a || !b) continue;
+    for (const k of ["x", "y", "z"] as const) {
+      eyeScale[side][k] = b[k] > 1e-5 ? THREE.MathUtils.clamp(a[k] / b[k], 0.25, 4) : 1;
+    }
+  }
+
+  const entries: SwapEntry[] = [];
+  target.root.traverse((o) => {
+    const b = o as THREE.Bone;
+    if (!b.isBone || target.bones.get(b.name) !== b) return;
+    const tr = target.rest.get(b.name)!;
+    const src = donor.bones.get(o.name) ?? null;
+    if (!src) {
+      entries.push({ t: b, src: null, tr });
+      return;
+    }
+    const sr = donor.rest.get(src.name)!;
+    const e: SwapEntry = { t: b, src, tr, sr, delta: sr.wq.clone().invert().multiply(tr.wq) };
+    if (b === target.hips && sHips) {
+      e.hips = true;
+    } else if (tHead && sHead && EYE.test(norm(b.name))) {
+      const side = /eyed?l/.test(norm(b.name)) ? "l" : "r";
+      e.basis = positionBasis(tr, sr, tHead.w, sHead.w, eyeScale[side]);
+    } else if (tHips && sHips && isUnder(b, target.hips!) && isUnder(src, donor.hips!)) {
+      e.basis = positionBasis(tr, sr, tHips.w, sHips.w, new THREE.Vector3(ratio, ratio, ratio));
+    }
+    entries.push(e);
+  });
+  return { target, donor, ratio, entries };
+}
+
+const _q = new THREE.Quaternion();
+const _v = new THREE.Vector3();
+
+export function applySwap(swap: Swap): void {
+  const { donor, target, entries, ratio } = swap;
+  donor.root.updateMatrixWorld(true);
+  target.root.updateMatrixWorld(true);
+  const wq = new Map<THREE.Object3D, THREE.Quaternion>();
+  for (const e of entries) {
+    const t = e.t;
+    let parentWQ = wq.get(t.parent!);
+    if (!parentWQ) {
+      parentWQ = t.parent!.getWorldQuaternion(new THREE.Quaternion());
+      wq.set(t.parent!, parentWQ);
+    }
+    if (!e.src || !e.delta) {
+      wq.set(t, parentWQ.clone().multiply(t.quaternion));
+      continue;
+    }
+    const w = e.src.getWorldQuaternion(new THREE.Quaternion()).multiply(e.delta);
+    wq.set(t, w);
+    t.quaternion.copy(_q.copy(parentWQ).invert().multiply(w));
+
+    if (e.hips) {
+      e.src.getWorldPosition(_v).sub(e.sr!.wp).multiplyScalar(ratio).add(e.tr.wp);
+      t.position.copy(t.parent!.worldToLocal(_v));
+    } else if (e.basis) {
+      t.position.copy(_v.copy(e.src.position).sub(e.sr!.p).applyMatrix3(e.basis)).add(e.tr.p);
+    } else {
+      t.position.copy(e.tr.p);
+    }
+
+    for (const k of ["x", "y", "z"] as const) {
+      t.scale[k] = e.tr.s[k] * (Math.abs(e.sr!.s[k]) > 1e-6 ? e.src.scale[k] / e.sr!.s[k] : 1);
+    }
+  }
+}
