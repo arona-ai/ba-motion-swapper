@@ -1239,7 +1239,6 @@ function takeModelForAr(): void {
   };
   currentModel.position.set(0, 0, 0);
   currentModel.quaternion.identity();
-  currentModel.rotation.x = -Math.PI / 2;
   currentModel.scale.setScalar(0.9 / Math.max(modelSize.y, 0.1));
   if (sourceScene) sourceScene.visible = false;
   scene.background = null;
