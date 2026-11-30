@@ -27,7 +27,20 @@ export interface SwapEntry {
   delta?: THREE.Quaternion;
   basis?: THREE.Matrix3;
   hips?: boolean;
+  /* un-driven cloth/hair root attached to a driven bone: hangs down under gravity instead of rigidly following big tilts */
+  hang?: { parentRest: THREE.Quaternion };
 }
+
+const HANG = /hair|skirt|coat|ribbon|cape|scarf|tail|string/i;
+const _twist = new THREE.Quaternion();
+const _dq = new THREE.Quaternion();
+const _sw = new THREE.Quaternion();
+const _want = new THREE.Quaternion();
+const _fol = new THREE.Quaternion();
+const smooth = (a: number, b: number, x: number) => {
+  const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+};
 
 export interface Swap {
   target: Rig;
@@ -130,7 +143,8 @@ export function buildSwap(target: Rig, donor: Rig): Swap {
     const tr = target.rest.get(b.name)!;
     const src = donor.bones.get(o.name) ?? null;
     if (!src) {
-      entries.push({ t: b, src: null, tr });
+      const pr = b.parent && donor.bones.has(b.parent.name) ? target.rest.get(b.parent.name) : undefined;
+      entries.push({ t: b, src: null, tr, hang: pr && HANG.test(b.name) ? { parentRest: pr.wq } : undefined });
       return;
     }
     const sr = donor.rest.get(src.name)!;
@@ -173,7 +187,27 @@ export function applySwap(swap: Swap): void {
       wq.set(t.parent!, parentWQ);
     }
     if (!e.src || !e.delta) {
-      wq.set(t, parentWQ.clone().multiply(t.quaternion));
+      const follow = _fol.copy(parentWQ).multiply(t.quaternion);
+      if (e.hang) {
+        /* split the parent's tilt into yaw (kept) and swing (pitch/roll, mostly cancelled) */
+        _dq.copy(parentWQ).multiply(_sw.copy(e.hang.parentRest).invert());
+        _twist.set(0, _dq.y, 0, _dq.w);
+        const tl = _twist.length();
+        if (tl > 1e-6) _twist.set(0, _dq.y / tl, 0, _dq.w / tl);
+        else _twist.identity();
+        _sw.copy(_twist).invert().multiply(_dq);
+        const swingDeg = 2 * Math.acos(Math.min(1, Math.abs(_sw.w))) * (180 / Math.PI);
+        const k = smooth(25, 70, swingDeg) * 0.85;
+        if (k > 0) {
+          _want.copy(_twist).multiply(e.tr.wq);
+          if (_want.dot(follow) < 0) _want.set(-_want.x, -_want.y, -_want.z, -_want.w);
+          const w = follow.clone().slerp(_want, k);
+          t.quaternion.copy(_dq.copy(parentWQ).invert().multiply(w));
+          wq.set(t, w);
+          continue;
+        }
+      }
+      wq.set(t, follow.clone());
       continue;
     }
     const w = dRootQInv.clone().multiply(e.src.getWorldQuaternion(new THREE.Quaternion())).multiply(e.delta);

@@ -807,7 +807,8 @@ function reattachHeldProps(): void {
     th.getWorldPosition(_ht);
     _off.copy(_ht).sub(_hd);
   }
-  if (best === Infinity) return;
+  /* only follow the hand while the donor actually holds the prop (e.g. not while it lies on the floor in a pickup clip) */
+  if (best === Infinity || best > (donorRig.height * 0.2) ** 2) return;
   wb.getWorldPosition(_hd).add(_off);
   wb.position.copy(wb.parent.worldToLocal(_hd));
   wb.updateMatrixWorld(true);
