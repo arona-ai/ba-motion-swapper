@@ -409,6 +409,24 @@ body.ar-active #btn-reset {
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
 }
 
+.empty-state {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: #0d1117a6;
+  backdrop-filter: blur(6px);
+  color: var(--fg-muted);
+  font-size: 13px;
+  z-index: 4;
+}
+.empty-state.hidden {
+  display: none;
+}
+
 .loading {
   position: absolute;
   inset: 0;

@@ -42,6 +42,25 @@ scene.add(ambient, keyLight, rimLight);
 const grid = new THREE.GridHelper(10, 10, 0x30363d, 0x21262d);
 scene.add(grid);
 
+/* placeholder shown until a model is loaded: Blender's default cube */
+const placeholder = new THREE.Mesh(
+  new THREE.BoxGeometry(2, 2, 2),
+  new THREE.MeshStandardMaterial({ color: 0x7a7a7a, roughness: 0.6, metalness: 0 }),
+);
+placeholder.position.y = 1;
+scene.add(placeholder);
+camera.position.set(4.5, 3.5, 6);
+controls.target.set(0, 1, 0);
+controls.update();
+const emptyState = el("empty-state");
+function hideEmptyState(): void {
+  emptyState.classList.add("hidden");
+}
+el("btn-load-model").addEventListener("click", () => {
+  if (btnModels.offsetParent !== null) openDrawer("models");
+  else search.focus();
+});
+
 /* state */
 const loader = new GLTFLoader();
 let currentModel: THREE.Object3D | null = null;
@@ -318,6 +337,7 @@ function disposeObject(root: THREE.Object3D): void {
 
 /* target model */
 function loadTarget(entry: ModelEntry): void {
+  hideEmptyState();
   setLoading(true, `Loading ${entry.name}…`);
   loader.load(
     modelUrl(entry.file),
@@ -364,6 +384,10 @@ function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationC
     if ((o as THREE.Mesh).isMesh && /^Mouth_/i.test(o.name)) targetMouths.push(o as THREE.Mesh);
   });
   scene.add(model);
+  placeholder.removeFromParent();
+  placeholder.geometry.dispose();
+  (placeholder.material as THREE.Material).dispose();
+  hideEmptyState();
   currentModel = model;
   currentFile = file;
   targetRig = captureRig(model);
@@ -1817,20 +1841,30 @@ async function stopAr(): Promise<void> {
   }
 }
 
+/* while AR runs, picking a different mode turns Stop into Restart */
+function arNeedsRestart(): boolean {
+  return !!arActive && arModeSel.value !== "off" && arModeSel.value !== arActive;
+}
+function syncArButton(): void {
+  if (arActive) btnAr.textContent = arNeedsRestart() ? "Restart AR" : "Stop AR";
+}
+arModeSel.addEventListener("change", syncArButton);
+
 btnAr.addEventListener("click", async () => {
   closeDrawers();
-  if (arActive) {
-    await stopAr();
-    return;
-  }
-  if (!currentModel) {
-    arStatus.textContent = "Load a model first.";
-    return;
-  }
   /* iOS only grants motion sensors inside the tap itself, so ask before any await */
   if (arModeSel.value === "slam" || (arModeSel.value === "auto" && isIos())) {
     const dm: any = (window as any).DeviceMotionEvent;
     if (dm && typeof dm.requestPermission === "function") void dm.requestPermission().catch(() => {});
+  }
+  if (arActive) {
+    const restart = arNeedsRestart();
+    await stopAr();
+    if (!restart) return;
+  }
+  if (!currentModel) {
+    arStatus.textContent = "Load a model first.";
+    return;
   }
   btnAr.disabled = true;
   try {
