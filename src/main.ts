@@ -170,6 +170,7 @@ const btnReset = el<HTMLButtonElement>("btn-reset");
 const btnFullscreen = el<HTMLButtonElement>("btn-fullscreen");
 const btnExport = el<HTMLButtonElement>("btn-export");
 const exportFormat = el<HTMLSelectElement>("export-format");
+const exportAspect = el<HTMLSelectElement>("export-aspect");
 const exportDuration = el<HTMLInputElement>("export-duration");
 const exportDurationVal = el("export-duration-val");
 const exportFps = el<HTMLInputElement>("export-fps");
@@ -1969,11 +1970,32 @@ function wait(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, Math.max(0, ms)));
 }
 
+let capturing = false;
+
+/* Export aspect presets: [width, height]. "auto" keeps the current screen aspect. */
+const ASPECT_PRESETS: Record<string, [number, number]> = {
+  "9:16": [720, 1280],
+  "16:9": [1280, 720],
+  "1:1": [960, 960],
+  "4:5": [864, 1080],
+  "3:4": [810, 1080],
+  "4:3": [1080, 810],
+};
+
 async function captureFrames(seconds: number, fps: number, onProgress: (p: number) => void): Promise<{ frames: ImageData[]; w: number; h: number }> {
   const src = renderer.domElement;
-  const scale = Math.min(1, 1280 / Math.max(src.width, src.height));
-  const w = Math.max(2, Math.round(src.width * scale));
-  const h = Math.max(2, Math.round(src.height * scale));
+  const sw = src.width;
+  const sh = src.height;
+  const preset = ASPECT_PRESETS[exportAspect.value];
+  let w: number;
+  let h: number;
+  if (preset) {
+    [w, h] = preset;
+  } else {
+    const scale = Math.min(1, 1280 / Math.max(sw, sh));
+    w = Math.max(2, Math.round(sw * scale));
+    h = Math.max(2, Math.round(sh * scale));
+  }
   const c = document.createElement("canvas");
   c.width = w;
   c.height = h;
@@ -1981,19 +2003,46 @@ async function captureFrames(seconds: number, fps: number, onProgress: (p: numbe
   if (!ctx) throw new Error("2D canvas unavailable");
   const frames: ImageData[] = [];
   const total = Math.max(1, Math.round(seconds * fps));
-  const dt = 1000 / fps;
-  const start = performance.now();
+  const step = 1 / fps;
   if (currentAction?.paused) {
     currentAction.paused = false;
     btnPlay.textContent = "Pause";
   }
-  for (let i = 0; i < total; i++) {
-    await wait(start + i * dt - performance.now());
-    renderer.render(scene, camera);
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(src, 0, 0, w, h);
-    frames.push(ctx.getImageData(0, 0, w, h));
-    onProgress(((i + 1) / total) * 80);
+  /* Advance the animation deterministically (fixed step per captured frame) instead of
+     sampling wall-clock time. On slow devices the render+readback takes longer than 1/fps,
+     so real-time sampling made the captured clip span MORE than `seconds` of animation,
+     which then played back too fast ("tua nhanh"). */
+  capturing = true;
+  clock.getDelta(); /* drop elapsed wall time so playback resumes cleanly afterwards */
+  try {
+    for (let i = 0; i < total; i++) {
+      stepMixer(step);
+      renderer.render(scene, camera);
+      ctx.clearRect(0, 0, w, h);
+      /* cover-fit: crop the source around its center so the chosen ratio is filled
+         without stretched/squashed frames. */
+      const sRatio = sw / sh;
+      const tRatio = w / h;
+      let sx = 0;
+      let sy = 0;
+      let sw2 = sw;
+      let sh2 = sh;
+      if (sRatio > tRatio) {
+        sw2 = sh * tRatio;
+        sx = (sw - sw2) / 2;
+      } else if (sRatio < tRatio) {
+        sh2 = sw / tRatio;
+        sy = (sh - sh2) / 2;
+      }
+      ctx.drawImage(src, sx, sy, sw2, sh2, 0, 0, w, h);
+      frames.push(ctx.getImageData(0, 0, w, h));
+      onProgress(((i + 1) / total) * 80);
+      /* yield occasionally so the UI repaints and the tab isn't frozen */
+      if ((i & 3) === 0) await wait(0);
+    }
+  } finally {
+    capturing = false;
+    clock.getDelta();
   }
   return { frames, w, h };
 }
@@ -2115,7 +2164,8 @@ btnExport.addEventListener("click", async () => {
       blob = await encodeMp4(frames, w, h, fps);
       ext = "mp4";
     }
-    download(blob, "ba-motion-swapper." + ext);
+    const aspectTag = exportAspect.value === "auto" ? "" : "_" + exportAspect.value.replace(":", "x");
+    download(blob, "ba-motion-swapper" + aspectTag + "." + ext);
     exportProgress.value = 100;
     exportStatus.textContent = "Done";
   } catch (e) {
@@ -2205,6 +2255,9 @@ let acc = 0;
 let frames = 0;
 function animate(): void {
   const dt = clock.getDelta();
+  /* While exporting, the capture loop drives the mixer with a fixed step and renders
+     each frame itself. Skipping here prevents double-advancing the animation. */
+  if (capturing) return;
   stepMixer(dt);
   if (!arActive) {
     moveCameraWasd(dt);
