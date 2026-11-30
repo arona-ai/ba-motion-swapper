@@ -361,6 +361,13 @@ function updateMouthVis(): void {
   }
   for (const m of targetMouths) m.visible = (m.morphTargetInfluences?.[0] ?? 0) < 0.5;
 }
+/* glTF node weights default some body meshes to morph=1, deforming them into spikes; only Mouth_* morphs are meaningful */
+function resetBodyMorphs(root: THREE.Object3D): void {
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (m.isMesh && !/^Mouth_/i.test(m.name) && m.morphTargetInfluences) m.morphTargetInfluences.fill(0);
+  });
+}
 function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationClip[] }, file: string): void {
   const keepSource = currentModel ? animSource.value : "";
   const keepClip = activeClips[Number(animSelect.value)]?.name ?? wantedClip;
@@ -383,6 +390,7 @@ function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationC
   model.traverse((o) => {
     if ((o as THREE.Mesh).isMesh && /^Mouth_/i.test(o.name)) targetMouths.push(o as THREE.Mesh);
   });
+  resetBodyMorphs(model);
   scene.add(model);
   placeholder.removeFromParent();
   placeholder.geometry.dispose();
@@ -406,6 +414,7 @@ function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationC
 
   mixer = new THREE.AnimationMixer(model);
   ownClips = gltf.animations;
+  sanitizeQuaternionTracks(ownClips);
   clipCache.set(file, ownClips);
 
   wantedClip = keepClip;
@@ -514,6 +523,29 @@ function buildBorrowedMouths(): void {
   setLook();
 }
 
+function sanitizeQuaternionTracks(clips: THREE.AnimationClip[]): void {
+  for (const clip of clips) {
+    for (const track of clip.tracks) {
+      if (!/\.quaternion$/.test(track.name)) continue;
+      const v = track.values;
+      for (let i = 0; i < v.length; i += 4) {
+        const len = Math.hypot(v[i], v[i + 1], v[i + 2], v[i + 3]);
+        if (!isFinite(len) || len < 1e-6) {
+          v[i] = 0;
+          v[i + 1] = 0;
+          v[i + 2] = 0;
+          v[i + 3] = 1;
+        } else {
+          v[i] /= len;
+          v[i + 1] /= len;
+          v[i + 2] /= len;
+          v[i + 3] /= len;
+        }
+      }
+    }
+  }
+}
+
 function playIdle(): void {
   if (!mixer || !targetRig || !swap) return;
   mixer.stopAllAction();
@@ -586,8 +618,10 @@ function loadClipsForFile(file: string): void {
     (gltf) => {
       resetSource();
       sourceScene = gltf.scene;
+      resetBodyMorphs(sourceScene);
       donorRig = captureRig(gltf.scene);
       donorClips = gltf.animations;
+      sanitizeQuaternionTracks(donorClips);
       donorMixer = new THREE.AnimationMixer(gltf.scene);
       (arActive && arRig ? arRig : scene).add(gltf.scene);
       donorMouths.clear();
