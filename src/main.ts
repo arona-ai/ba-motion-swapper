@@ -2080,7 +2080,15 @@ function renderCropOverlay(): void {
 
 type CropDrag =
   | { mode: "move"; startX: number; startY: number; startCx: number; startCy: number }
-  | { mode: "resize"; edge: string; anchorX: number; anchorY: number; ratio: number };
+  | {
+      mode: "resize";
+      edge: string;
+      anchorX: number;
+      anchorY: number;
+      centerX: number;
+      centerY: number;
+      ratio: number;
+    };
 let cropDrag: CropDrag | null = null;
 
 function pointInViewport(e: PointerEvent): { x: number; y: number } {
@@ -2110,6 +2118,8 @@ for (const handle of cropHandles) {
       edge,
       anchorX: (edge.includes("w") ? box.right : box.left) - vr.left,
       anchorY: (edge.includes("n") ? box.bottom : box.top) - vr.top,
+      centerX: (box.left + box.right) / 2 - vr.left,
+      centerY: (box.top + box.bottom) / 2 - vr.top,
       ratio: exportRatio(),
     };
     handle.classList.add("dragging");
@@ -2119,7 +2129,7 @@ for (const handle of cropHandles) {
   });
 }
 
-/* Drag the frame to move it; drag a corner to resize (ratio stays locked). */
+/* Drag the grip to move; drag an edge/corner to resize (ratio stays locked). */
 window.addEventListener("pointermove", (e) => {
   if (!cropDrag) return;
   const cw = viewport.clientWidth;
@@ -2133,18 +2143,26 @@ window.addEventListener("pointermove", (e) => {
     cropCx = (r.x + r.w / 2) / cw;
     cropCy = (r.y + r.h / 2) / ch;
   } else {
-    const { edge, anchorX, anchorY, ratio } = cropDrag;
+    const { edge, anchorX, anchorY, centerX, centerY, ratio } = cropDrag;
+    const east = edge.includes("e");
     const west = edge.includes("w");
+    const south = edge.includes("s");
     const north = edge.includes("n");
-    const availX = Math.max(1, west ? anchorX : cw - anchorX);
-    const availY = Math.max(1, north ? anchorY : ch - anchorY);
+    const hasX = east || west;
+    const hasY = north || south;
+    /* Edges pin only one axis; the other one grows around the box center. */
+    const availX = Math.max(1, east ? cw - anchorX : west ? anchorX : Math.min(centerX, cw - centerX));
+    const availY = Math.max(1, south ? ch - anchorY : north ? anchorY : Math.min(centerY, ch - centerY));
     const maxW = Math.max(1, Math.min(availX, availY * ratio));
     const minW = Math.min(48, maxW);
-    let w = Math.max(Math.abs(p.x - anchorX), Math.abs(p.y - anchorY) * ratio);
+    let w: number;
+    if (hasX && hasY) w = Math.max(Math.abs(p.x - anchorX), Math.abs(p.y - anchorY) * ratio);
+    else if (hasX) w = Math.abs(p.x - anchorX);
+    else w = Math.abs(p.y - anchorY) * ratio;
     w = Math.min(Math.max(w, minW), maxW);
     const h = w / ratio;
-    const x = west ? anchorX - w : anchorX;
-    const y = north ? anchorY - h : anchorY;
+    const x = east ? anchorX : west ? anchorX - w : centerX - w / 2;
+    const y = south ? anchorY : north ? anchorY - h : centerY - h / 2;
     const fit = fitRect(cw, ch, ratio);
     cropFill = Math.min(1, w / fit.w);
     cropCx = (x + w / 2) / cw;
