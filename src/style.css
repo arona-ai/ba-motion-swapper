@@ -512,6 +512,31 @@ input[type="range"],
 input[type="color"] {
   width: 100%;
 }
+.size-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.size-row input[type="number"] {
+  flex: 1;
+  min-width: 0;
+}
+.size-row em {
+  flex: none;
+}
+input[type="number"] {
+  background: var(--bg-subtle);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  font-size: 13px;
+  font-family: ui-monospace, monospace;
+  outline: none;
+}
+input[type="number"]:focus {
+  border-color: var(--accent);
+}
 select {
   background: var(--bg-subtle);
   color: var(--fg);
@@ -660,7 +685,8 @@ input[type="color"] {
     min-height: 44px;
     font-size: 14px;
   }
-  select {
+  select,
+  input[type="number"] {
     min-height: 44px;
     font-size: 15px;
   }

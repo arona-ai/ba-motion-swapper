@@ -180,7 +180,15 @@
               <option value="4:5">4:5 — Portrait 864×1080 (Instagram)</option>
               <option value="3:4">3:4 — Portrait 810×1080</option>
               <option value="4:3">4:3 — Landscape 1080×810</option>
+              <option value="custom">Custom</option>
             </select>
+          </label>
+          <label class="field"><span>Size (px)</span>
+            <div class="size-row">
+              <input id="export-width" type="number" inputmode="numeric" min="2" max="4096" step="1" value="720" />
+              <em>×</em>
+              <input id="export-height" type="number" inputmode="numeric" min="2" max="4096" step="1" value="1280" />
+            </div>
           </label>
           <label class="field"><span>Duration <em id="export-duration-val">3.0s</em></span><input id="export-duration" type="range" min="1" max="10" step="0.5" value="3" /></label>
           <label class="field"><span>FPS <em id="export-fps-val">30</em></span><input id="export-fps" type="range" min="1" max="60" step="1" value="30" /></label>

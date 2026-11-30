@@ -171,6 +171,8 @@ const btnFullscreen = el<HTMLButtonElement>("btn-fullscreen");
 const btnExport = el<HTMLButtonElement>("btn-export");
 const exportFormat = el<HTMLSelectElement>("export-format");
 const exportAspect = el<HTMLSelectElement>("export-aspect");
+const exportWidth = el<HTMLInputElement>("export-width");
+const exportHeight = el<HTMLInputElement>("export-height");
 const exportDuration = el<HTMLInputElement>("export-duration");
 const exportDurationVal = el("export-duration-val");
 const exportFps = el<HTMLInputElement>("export-fps");
@@ -1982,20 +1984,49 @@ const ASPECT_PRESETS: Record<string, [number, number]> = {
   "4:3": [1080, 810],
 };
 
+function autoExportSize(): [number, number] {
+  const src = renderer.domElement;
+  const sw = Math.max(2, src.width || viewport.clientWidth || 720);
+  const sh = Math.max(2, src.height || viewport.clientHeight || 1280);
+  const scale = Math.min(1, 1280 / Math.max(sw, sh));
+  return [Math.max(2, Math.round(sw * scale)), Math.max(2, Math.round(sh * scale))];
+}
+
+/* Fill the px inputs when a preset is picked from the dropdown. */
+function syncAspectInputs(): void {
+  const choice = exportAspect.value;
+  const size = choice === "auto" ? autoExportSize() : ASPECT_PRESETS[choice];
+  if (!size) return;
+  exportWidth.value = String(size[0]);
+  exportHeight.value = String(size[1]);
+}
+
+/* Typing a custom width/height switches the dropdown to "Custom". */
+function markAspectCustom(): void {
+  if (exportAspect.value !== "custom") exportAspect.value = "custom";
+}
+/* Only digits are allowed in the size inputs (no "e", signs or decimals). */
+function onSizeInput(input: HTMLInputElement): void {
+  const cleaned = input.value.replace(/[^\d]/g, "").slice(0, 4);
+  if (input.value !== cleaned) input.value = cleaned;
+  markAspectCustom();
+}
+exportAspect.addEventListener("change", syncAspectInputs);
+exportWidth.addEventListener("input", () => onSizeInput(exportWidth));
+exportHeight.addEventListener("input", () => onSizeInput(exportHeight));
+
 async function captureFrames(seconds: number, fps: number, onProgress: (p: number) => void): Promise<{ frames: ImageData[]; w: number; h: number }> {
   const src = renderer.domElement;
   const sw = src.width;
   const sh = src.height;
-  const preset = ASPECT_PRESETS[exportAspect.value];
-  let w: number;
-  let h: number;
-  if (preset) {
-    [w, h] = preset;
-  } else {
-    const scale = Math.min(1, 1280 / Math.max(sw, sh));
-    w = Math.max(2, Math.round(sw * scale));
-    h = Math.max(2, Math.round(sh * scale));
+  /* The px inputs are the source of truth; presets just fill them in. */
+  let w = Math.round(Number(exportWidth.value));
+  let h = Math.round(Number(exportHeight.value));
+  if (!Number.isFinite(w) || w < 2 || !Number.isFinite(h) || h < 2) {
+    [w, h] = autoExportSize();
   }
+  w = Math.min(4096, Math.max(2, w));
+  h = Math.min(4096, Math.max(2, h));
   const c = document.createElement("canvas");
   c.width = w;
   c.height = h;
@@ -2164,8 +2195,7 @@ btnExport.addEventListener("click", async () => {
       blob = await encodeMp4(frames, w, h, fps);
       ext = "mp4";
     }
-    const aspectTag = exportAspect.value === "auto" ? "" : "_" + exportAspect.value.replace(":", "x");
-    download(blob, "ba-motion-swapper" + aspectTag + "." + ext);
+    download(blob, `ba-motion-swapper_${w}x${h}.${ext}`);
     exportProgress.value = 100;
     exportStatus.textContent = "Done";
   } catch (e) {
@@ -2207,6 +2237,7 @@ function resize(): void {
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
   }
+  if (exportAspect.value === "auto") syncAspectInputs();
 }
 new ResizeObserver(resize).observe(viewport);
 window.addEventListener("orientationchange", () => setTimeout(resize, 100));
