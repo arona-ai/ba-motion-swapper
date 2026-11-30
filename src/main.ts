@@ -2075,7 +2075,9 @@ function renderCropOverlay(): void {
   cropBox.style.top = `${r.y}px`;
   cropBox.style.width = `${r.w}px`;
   cropBox.style.height = `${r.h}px`;
-  cropBadge.textContent = `${exportWidth.value} × ${exportHeight.value}`;
+  const srcSize = renderer.domElement;
+  const cr = cropRect(srcSize.width || cw, srcSize.height || ch, exportRatio());
+  cropBadge.textContent = `${Math.round(cr.w)} × ${Math.round(cr.h)}`;
 }
 
 type CropDrag =
