@@ -105,36 +105,19 @@ function positionBasis(tr: BoneRest, sr: BoneRest, tRef: THREE.Matrix4, sRef: TH
   return new THREE.Matrix3().setFromMatrix4(m);
 }
 
-function eyeSize(rig: Rig, side: "l" | "r"): THREE.Vector3 | null {
-  if (!rig.head) return null;
-  const inv = rig.rest.get(rig.head.name)!.w.clone().invert();
-  const box = new THREE.Box3();
-  for (const [name, b] of rig.bones) {
-    const n = norm(name);
-    if (!EYE.test(n) || !new RegExp("eyed?" + side).test(n)) continue;
-    box.expandByPoint(rig.rest.get(b.name)!.wp.clone().applyMatrix4(inv));
-  }
-  return box.isEmpty() ? null : box.getSize(new THREE.Vector3());
-}
-
 export function buildSwap(target: Rig, donor: Rig): Swap {
   const ratio = target.height / donor.height;
   const tHips = target.hips ? target.rest.get(target.hips.name)! : null;
   const sHips = donor.hips ? donor.rest.get(donor.hips.name)! : null;
   const tHead = target.head ? target.rest.get(target.head.name)! : null;
   const sHead = donor.head ? donor.rest.get(donor.head.name)! : null;
+  /* Eye bones move in head space (lids/eyes slide in a few mm), so the donor's offsets carry over almost 1:1.
+     Per-axis scaling from bone bounding boxes blew the lid travel up 3-4x on models with extra eye helper bones
+     (eyes ended up half open instead of closed), so use one uniform scale. */
   const eyeScale: Record<"l" | "r", THREE.Vector3> = {
-    l: new THREE.Vector3(1, 1, 1),
-    r: new THREE.Vector3(1, 1, 1),
+    l: new THREE.Vector3(1, 1, 1).multiplyScalar(THREE.MathUtils.clamp(ratio, 0.5, 2)),
+    r: new THREE.Vector3(1, 1, 1).multiplyScalar(THREE.MathUtils.clamp(ratio, 0.5, 2)),
   };
-  for (const side of ["l", "r"] as const) {
-    const a = eyeSize(target, side);
-    const b = eyeSize(donor, side);
-    if (!a || !b) continue;
-    for (const k of ["x", "y", "z"] as const) {
-      eyeScale[side][k] = b[k] > 1e-5 ? THREE.MathUtils.clamp(a[k] / b[k], 0.25, 4) : 1;
-    }
-  }
 
   const entries: SwapEntry[] = [];
   target.root.traverse((o) => {
