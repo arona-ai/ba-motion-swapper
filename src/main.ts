@@ -459,7 +459,7 @@ function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationC
   mixer.update(0);
   updateMouthVis();
   updateInfo();
-  btnExport.disabled = false;
+  syncExportDisabled();
   setLoading(false);
 }
 
@@ -1517,6 +1517,7 @@ async function startMarkerAr(): Promise<void> {
   });
   root.add(arRig!);
   arActive = "marker";
+  syncExportDisabled();
   arStatus.textContent = "Marker mode: point the camera at the Hiro marker.";
   btnAr.textContent = "Stop AR";
   document.body.classList.add("ar-active");
@@ -1650,6 +1651,7 @@ async function startSlamAr(): Promise<void> {
     },
   ]);
   arActive = "slam";
+  syncExportDisabled();
   document.body.classList.add("ar-active");
   btnAr.textContent = "Stop AR";
   arStatus.textContent = "Move the phone slowly, then tap a surface to place the model.";
@@ -1748,6 +1750,7 @@ async function startWebXr(): Promise<void> {
   });
 
   arActive = "webxr";
+  syncExportDisabled();
   arStatus.textContent = "Move the phone to find a surface, then tap to place.";
   btnAr.textContent = "Stop AR";
   document.body.classList.add("ar-active");
@@ -1874,6 +1877,7 @@ async function stopAr(): Promise<void> {
     resize();
     btnAr.textContent = "Start AR";
     document.body.classList.remove("ar-active");
+    syncExportDisabled();
   } finally {
     arStopping = false;
     await refreshArStatus();
@@ -2015,6 +2019,150 @@ exportAspect.addEventListener("change", syncAspectInputs);
 exportWidth.addEventListener("input", () => onSizeInput(exportWidth));
 exportHeight.addEventListener("input", () => onSizeInput(exportHeight));
 
+/* ---- interactive export crop frame ---- */
+const cropFrame = el<HTMLDivElement>("crop-frame");
+const cropBox = el<HTMLDivElement>("crop-box");
+const cropBadge = el<HTMLSpanElement>("crop-badge");
+const cropGuide = el<HTMLInputElement>("crop-guide");
+const cropHandles = Array.from(document.querySelectorAll<HTMLElement>("#crop-box .crop-handle"));
+
+/* Framing state: the crop rectangle is centered at (cx, cy) and sized as a fraction
+   (fill) of the largest rectangle of the export ratio that fits in the viewport. */
+let cropCx = 0.5;
+let cropCy = 0.5;
+let cropFill = 1;
+
+function exportRatio(): number {
+  const w = Math.max(1, Number(exportWidth.value) || 1);
+  const h = Math.max(1, Number(exportHeight.value) || 1);
+  return w / h;
+}
+
+function fitRect(cw: number, ch: number, ratio: number): { x: number; y: number; w: number; h: number } {
+  let w: number;
+  let h: number;
+  if (cw / ch > ratio) {
+    h = ch;
+    w = h * ratio;
+  } else {
+    w = cw;
+    h = w / ratio;
+  }
+  return { x: (cw - w) / 2, y: (ch - h) / 2, w, h };
+}
+
+function cropRect(cw: number, ch: number, ratio: number): { x: number; y: number; w: number; h: number } {
+  const fit = fitRect(cw, ch, ratio);
+  const w = Math.max(1, fit.w * cropFill);
+  const h = Math.max(1, fit.h * cropFill);
+  const x = Math.min(Math.max(cropCx * cw - w / 2, 0), Math.max(0, cw - w));
+  const y = Math.min(Math.max(cropCy * ch - h / 2, 0), Math.max(0, ch - h));
+  return { x, y, w, h };
+}
+
+let cropSignature = "";
+function renderCropOverlay(): void {
+  const show = !!currentModel && !arActive && cropGuide.checked;
+  const cw = viewport.clientWidth;
+  const ch = viewport.clientHeight;
+  const sig = `${show}|${cw}|${ch}|${exportWidth.value}|${exportHeight.value}|${cropCx}|${cropCy}|${cropFill}`;
+  if (sig === cropSignature) return;
+  cropSignature = sig;
+  cropFrame.hidden = !show;
+  if (!show || !cw || !ch) return;
+  const r = cropRect(cw, ch, exportRatio());
+  cropBox.style.left = `${r.x}px`;
+  cropBox.style.top = `${r.y}px`;
+  cropBox.style.width = `${r.w}px`;
+  cropBox.style.height = `${r.h}px`;
+  cropBadge.textContent = `${exportWidth.value} × ${exportHeight.value}`;
+}
+
+type CropDrag =
+  | { mode: "move"; startX: number; startY: number; startCx: number; startCy: number }
+  | { mode: "resize"; edge: string; anchorX: number; anchorY: number; ratio: number };
+let cropDrag: CropDrag | null = null;
+
+function pointInViewport(e: PointerEvent): { x: number; y: number } {
+  const r = viewport.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+cropBox.addEventListener("pointerdown", (e) => {
+  if (!currentModel || arActive || e.button !== 0) return;
+  if ((e.target as HTMLElement).classList.contains("crop-handle")) return;
+  const p = pointInViewport(e);
+  cropDrag = { mode: "move", startX: p.x, startY: p.y, startCx: cropCx, startCy: cropCy };
+  cropBox.classList.add("dragging");
+  cropBox.setPointerCapture(e.pointerId);
+  e.preventDefault();
+  e.stopPropagation();
+});
+
+for (const handle of cropHandles) {
+  handle.addEventListener("pointerdown", (e) => {
+    if (!currentModel || arActive || e.button !== 0) return;
+    const edge = handle.dataset.edge ?? "se";
+    const box = cropBox.getBoundingClientRect();
+    const vr = viewport.getBoundingClientRect();
+    cropDrag = {
+      mode: "resize",
+      edge,
+      anchorX: (edge.includes("w") ? box.right : box.left) - vr.left,
+      anchorY: (edge.includes("n") ? box.bottom : box.top) - vr.top,
+      ratio: exportRatio(),
+    };
+    handle.classList.add("dragging");
+    handle.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    e.stopPropagation();
+  });
+}
+
+/* Drag the frame to move it; drag a corner to resize (ratio stays locked). */
+window.addEventListener("pointermove", (e) => {
+  if (!cropDrag) return;
+  const cw = viewport.clientWidth;
+  const ch = viewport.clientHeight;
+  if (!cw || !ch) return;
+  const p = pointInViewport(e);
+  if (cropDrag.mode === "move") {
+    cropCx = cropDrag.startCx + (p.x - cropDrag.startX) / cw;
+    cropCy = cropDrag.startCy + (p.y - cropDrag.startY) / ch;
+    const r = cropRect(cw, ch, exportRatio());
+    cropCx = (r.x + r.w / 2) / cw;
+    cropCy = (r.y + r.h / 2) / ch;
+  } else {
+    const { edge, anchorX, anchorY, ratio } = cropDrag;
+    const west = edge.includes("w");
+    const north = edge.includes("n");
+    const availX = Math.max(1, west ? anchorX : cw - anchorX);
+    const availY = Math.max(1, north ? anchorY : ch - anchorY);
+    const maxW = Math.max(1, Math.min(availX, availY * ratio));
+    const minW = Math.min(48, maxW);
+    let w = Math.max(Math.abs(p.x - anchorX), Math.abs(p.y - anchorY) * ratio);
+    w = Math.min(Math.max(w, minW), maxW);
+    const h = w / ratio;
+    const x = west ? anchorX - w : anchorX;
+    const y = north ? anchorY - h : anchorY;
+    const fit = fitRect(cw, ch, ratio);
+    cropFill = Math.min(1, w / fit.w);
+    cropCx = (x + w / 2) / cw;
+    cropCy = (y + h / 2) / ch;
+  }
+  renderCropOverlay();
+  e.preventDefault();
+});
+
+function endCropDrag(): void {
+  if (!cropDrag) return;
+  cropDrag = null;
+  cropBox.classList.remove("dragging");
+  for (const h of cropHandles) h.classList.remove("dragging");
+}
+window.addEventListener("pointerup", endCropDrag);
+window.addEventListener("pointercancel", endCropDrag);
+
 async function captureFrames(seconds: number, fps: number, onProgress: (p: number) => void): Promise<{ frames: ImageData[]; w: number; h: number }> {
   const src = renderer.domElement;
   const sw = src.width;
@@ -2050,22 +2198,9 @@ async function captureFrames(seconds: number, fps: number, onProgress: (p: numbe
       stepMixer(step);
       renderer.render(scene, camera);
       ctx.clearRect(0, 0, w, h);
-      /* cover-fit: crop the source around its center so the chosen ratio is filled
-         without stretched/squashed frames. */
-      const sRatio = sw / sh;
-      const tRatio = w / h;
-      let sx = 0;
-      let sy = 0;
-      let sw2 = sw;
-      let sh2 = sh;
-      if (sRatio > tRatio) {
-        sw2 = sh * tRatio;
-        sx = (sw - sw2) / 2;
-      } else if (sRatio < tRatio) {
-        sh2 = sw / tRatio;
-        sy = (sh - sh2) / 2;
-      }
-      ctx.drawImage(src, sx, sy, sw2, sh2, 0, 0, w, h);
+      /* Crop the region selected by the on-screen frame; the 3D view is never stretched. */
+      const cr = cropRect(sw, sh, w / h);
+      ctx.drawImage(src, cr.x, cr.y, cr.w, cr.h, 0, 0, w, h);
       frames.push(ctx.getImageData(0, 0, w, h));
       onProgress(((i + 1) / total) * 80);
       /* yield occasionally so the UI repaints and the tab isn't frozen */
@@ -2164,6 +2299,11 @@ async function encodeMp4(frames: ImageData[], w: number, h: number, fps: number)
 }
 
 let exporting = false;
+
+function syncExportDisabled(): void {
+  btnExport.disabled = exporting || !currentModel || !!arActive;
+}
+
 btnExport.addEventListener("click", async () => {
   if (exporting) return;
   exporting = true;
@@ -2204,8 +2344,8 @@ btnExport.addEventListener("click", async () => {
     alert("Export failed: " + (e as Error).message);
   } finally {
     btnExport.textContent = label;
-    btnExport.disabled = false;
     exporting = false;
+    syncExportDisabled();
     setTimeout(() => {
       exportProgress.classList.add("hidden");
       exportStatus.textContent = "";
@@ -2308,5 +2448,6 @@ function animate(): void {
     frames = 0;
   }
   renderer.render(scene, camera);
+  renderCropOverlay();
 }
 renderer.setAnimationLoop(animate);
