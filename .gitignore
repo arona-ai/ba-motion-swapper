@@ -5,6 +5,9 @@ dist-ssr/
 .vite/
 *.tsbuildinfo
 
+# 8th Wall engine binary (Niantic Spatial license, not MIT): copied from node_modules by postinstall
+public/xr8/
+
 # Local env & SSL
 .env
 .env.*

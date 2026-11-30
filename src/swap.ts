@@ -33,6 +33,8 @@ export interface Swap {
   target: Rig;
   donor: Rig;
   ratio: number;
+  /* hips travel multiplier; 1 when donor props (car, weapon...) move 1:1 and the target must stay attached */
+  travelRatio?: number;
   entries: SwapEntry[];
 }
 
@@ -148,30 +150,48 @@ export function buildSwap(target: Rig, donor: Rig): Swap {
 
 const _q = new THREE.Quaternion();
 const _v = new THREE.Vector3();
+const _w = new THREE.Vector3();
+const _m = new THREE.Matrix4();
 
+/* All math runs in each rig's own root-local frame, so it stays correct when both rigs sit under a
+   scaled/rotated parent (the AR group). Rest data was captured with identity roots. */
 export function applySwap(swap: Swap): void {
   const { donor, target, entries, ratio } = swap;
   donor.root.updateMatrixWorld(true);
   target.root.updateMatrixWorld(true);
+  const dInv = donor.root.matrixWorld.clone().invert();
+  const tInv = target.root.matrixWorld.clone().invert();
+  const dRootQ = donor.root.getWorldQuaternion(new THREE.Quaternion());
+  const dRootQInv = dRootQ.clone().invert();
+  const tRootQInv = target.root.getWorldQuaternion(new THREE.Quaternion()).invert();
   const wq = new Map<THREE.Object3D, THREE.Quaternion>();
   for (const e of entries) {
     const t = e.t;
     let parentWQ = wq.get(t.parent!);
     if (!parentWQ) {
-      parentWQ = t.parent!.getWorldQuaternion(new THREE.Quaternion());
+      parentWQ = tRootQInv.clone().multiply(t.parent!.getWorldQuaternion(new THREE.Quaternion()));
       wq.set(t.parent!, parentWQ);
     }
     if (!e.src || !e.delta) {
       wq.set(t, parentWQ.clone().multiply(t.quaternion));
       continue;
     }
-    const w = e.src.getWorldQuaternion(new THREE.Quaternion()).multiply(e.delta);
+    const w = dRootQInv.clone().multiply(e.src.getWorldQuaternion(new THREE.Quaternion())).multiply(e.delta);
     wq.set(t, w);
     t.quaternion.copy(_q.copy(parentWQ).invert().multiply(w));
 
     if (e.hips) {
-      e.src.getWorldPosition(_v).sub(e.sr!.wp).multiplyScalar(ratio).add(e.tr.wp);
-      t.position.copy(t.parent!.worldToLocal(_v));
+      e.src.getWorldPosition(_v).applyMatrix4(dInv);
+      const srcPos = _w.copy(_v);
+      _v.sub(e.sr!.wp).multiplyScalar(swap.travelRatio ?? ratio).add(e.tr.wp);
+      if (swap.travelRatio === 1) {
+        /* riding a prop (car): sit exactly where the donor sits horizontally, ignore rest-pose x/z offsets */
+        _v.x = srcPos.x;
+        _v.z = srcPos.z;
+      }
+      /* target-root-local -> t.parent local */
+      _m.copy(tInv).multiply(t.parent!.matrixWorld).invert();
+      t.position.copy(_v.applyMatrix4(_m));
     } else if (e.basis) {
       t.position.copy(_v.copy(e.src.position).sub(e.sr!.p).applyMatrix3(e.basis)).add(e.tr.p);
     } else {

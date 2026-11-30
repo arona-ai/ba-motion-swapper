@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>BA Animation Mixer</title>
+    <title>BA Motion Swapper</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
@@ -11,7 +11,7 @@
     <header class="gh-header">
       <div class="gh-header-left">
         <svg class="gh-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="M3 7l9 5 9-5M12 12v10"/></svg>
-        <span class="gh-repo-name">BA Animation Mixer</span>
+        <span class="gh-repo-name">BA Motion Swapper</span>
       </div>
       <div class="gh-header-right">
         <button id="btn-models" class="btn mobile-only">☰ Models</button>
@@ -91,6 +91,7 @@
             <select id="ar-mode">
               <option value="auto" selected>Auto (ARCore if available)</option>
               <option value="webxr">WebXR / ARCore</option>
+              <option value="slam">SLAM markerless (8th Wall)</option>
               <option value="marker">Marker (no ARCore)</option>
               <option value="off">Off</option>
             </select>
@@ -102,10 +103,14 @@
               <option value="high">High / small or far marker</option>
             </select>
           </label>
+          <label class="field"><span>AR model scale <em id="ar-scale-val">1.0x</em></span>
+            <input id="ar-scale" type="range" min="0.1" max="5" step="0.05" value="1" />
+          </label>
           <button id="btn-ar" class="btn">Start AR</button>
           <div id="ar-status" class="hint">Checking AR support…</div>
           <a id="marker-link" class="btn" href="/ar/hiro.png" download="hiro-marker.png">Download Hiro marker</a>
           <div class="hint">Marker mode: print the image, point the camera at it. No ARCore needed.</div>
+          <div class="hint">SLAM mode: move the phone slowly, then tap a surface to place. Uses the 8th Wall engine binary, &copy; Niantic Spatial, <a href="https://github.com/8thwall/engine/blob/main/LICENSE" target="_blank" rel="noopener">license</a>.</div>
         </section>
 
         <section class="card">

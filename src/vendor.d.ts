@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 declare module "gifenc" {
   export function GIFEncoder(opts?: unknown): {
     writeFrame(index: Uint8Array, width: number, height: number, opts?: Record<string, unknown>): void;

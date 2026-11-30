@@ -63,13 +63,10 @@ body {
 .gh-repo-owner {
   color: var(--fg-muted);
 }
-.gh-repo-owner:hover,
 .gh-repo-name {
-  color: var(--accent);
-  cursor: pointer;
-}
-.gh-repo-name {
+  color: var(--fg);
   font-weight: 600;
+  cursor: default;
 }
 .gh-slash {
   color: var(--fg-muted);
@@ -196,6 +193,9 @@ body {
 .hint {
   font-size: 12px;
   color: var(--fg-muted);
+}
+.hint a {
+  color: var(--accent);
 }
 .hint code {
   background: var(--bg-elevated);

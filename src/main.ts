@@ -99,7 +99,7 @@ function resetSource(): void {
   donorClips = [];
   renderProps();
   if (sourceScene && sourceScene !== currentModel) {
-    scene.remove(sourceScene);
+    sourceScene.removeFromParent();
     disposeObject(sourceScene);
   }
   sourceScene = null;
@@ -182,6 +182,8 @@ const arModeSel = el<HTMLSelectElement>("ar-mode");
 const btnAr = el<HTMLButtonElement>("btn-ar");
 const arStatus = el("ar-status");
 const arSens = el<HTMLSelectElement>("ar-sens");
+const arScaleSl = el<HTMLInputElement>("ar-scale");
+const arScaleVal = el("ar-scale-val");
 function closeDrawers(): void {
   sidebarEl?.classList.remove("open");
   panelEl?.classList.remove("open");
@@ -537,6 +539,7 @@ function playClip(index: number): void {
     action.play();
     currentAction = action;
   }
+  syncExportDuration(src);
   resetSkirtState();
   stepMixer(0);
   btnPlay.textContent = "Pause";
@@ -561,8 +564,7 @@ function loadClipsForFile(file: string): void {
       donorRig = captureRig(gltf.scene);
       donorClips = gltf.animations;
       donorMixer = new THREE.AnimationMixer(gltf.scene);
-      scene.add(gltf.scene);
-      if (arActive) gltf.scene.visible = false;
+      (arActive && arRig ? arRig : scene).add(gltf.scene);
       donorMouths.clear();
       donorProps = [];
       const propSet = new Set<THREE.Mesh>();
@@ -723,6 +725,36 @@ function resetSkirtState(): void {
   for (const c of skirtChains) c.init = false;
 }
 
+/* The donor's hand-held prop (phone/weapon) is animated in the donor's body space. Shift it by the
+   offset between the donor's and the target's nearest hand so it stays in the target's hand. */
+const _hp = new THREE.Vector3();
+const _hd = new THREE.Vector3();
+const _ht = new THREE.Vector3();
+const _off = new THREE.Vector3();
+function reattachHeldProps(): void {
+  if (!swap || !donorRig || !targetRig || swap.travelRatio === 1) return;
+  const wb = donorRig.bones.get("Bip001_Weapon");
+  if (!wb || !wb.parent || !donorProps.some((p) => p.obj.visible && /weapon/i.test(p.obj.name))) return;
+  targetRig.root.updateMatrixWorld(true);
+  wb.getWorldPosition(_hp);
+  let best = Infinity;
+  for (const n of ["Bip001_L_Hand", "Bip001_R_Hand"]) {
+    const dh = donorRig.bones.get(n);
+    const th = targetRig.bones.get(n);
+    if (!dh || !th) continue;
+    dh.getWorldPosition(_hd);
+    const d = _hd.distanceToSquared(_hp);
+    if (d >= best) continue;
+    best = d;
+    th.getWorldPosition(_ht);
+    _off.copy(_ht).sub(_hd);
+  }
+  if (best === Infinity) return;
+  wb.getWorldPosition(_hd).add(_off);
+  wb.position.copy(wb.parent.worldToLocal(_hd));
+  wb.updateMatrixWorld(true);
+}
+
 const SKIRT_PHYSICS = false; /* simulated skirt flew around on fast clips; use the animated skirt */
 function stepMixer(dt: number): void {
   restoreSkirtPose();
@@ -730,6 +762,7 @@ function stepMixer(dt: number): void {
     donorMixer?.update(dt);
     mixer?.update(dt);
     applySwap(swap);
+    reattachHeldProps();
     syncBorrowedMouths();
   } else {
     mixer?.update(dt);
@@ -1082,6 +1115,18 @@ function propVisibleInClip(p: Prop, clip: THREE.AnimationClip): boolean {
 
 function syncDonorProps(clip: THREE.AnimationClip): void {
   for (const p of donorProps) p.obj.visible = !p.off && propVisibleInClip(p, clip);
+  /* props (car etc.) travel unscaled in donor space, so the target's hips must travel 1:1 to stay on them */
+  if (swap) swap.travelRatio = donorProps.some((p) => p.obj.visible && /car|vehicle|bike|scooter/i.test(p.obj.name)) ? 1 : undefined;
+}
+
+function syncExportDuration(clip: THREE.AnimationClip | undefined): void {
+  if (!clip || !(clip.duration > 0)) return;
+  const secs = Math.round((clip.duration / Math.max(0.05, Number(speed.value))) * 10) / 10;
+  exportDuration.step = "0.1";
+  exportDuration.min = "0.5";
+  exportDuration.max = String(Math.max(10, Math.ceil(secs)));
+  exportDuration.value = String(Math.max(0.5, secs));
+  exportDurationVal.textContent = Number(exportDuration.value).toFixed(1) + "s";
 }
 
 function syncVariants(clip: THREE.AnimationClip): void {
@@ -1133,7 +1178,10 @@ scrub.addEventListener("input", () => {
 speed.addEventListener("input", () => {
   const v = Number(speed.value);
   speedVal.textContent = `${v.toFixed(2)}×`;
-  if (currentAction) currentAction.setEffectiveTimeScale(v);
+  if (currentAction) {
+    currentAction.setEffectiveTimeScale(v);
+    syncExportDuration(currentAction.getClip());
+  }
 });
 loopCheck.addEventListener("change", () => {
   if (!currentAction) return;
@@ -1195,7 +1243,7 @@ bgClear.addEventListener("click", () => {
 applyBackground();
 
 /* ---- AR: WebXR/ARCore when available, marker tracking as fallback ---- */
-type ArKind = "webxr" | "marker";
+type ArKind = "webxr" | "marker" | "slam";
 let arActive: ArKind | null = null;
 let arSource: any = null;
 let arContext: any = null;
@@ -1208,6 +1256,7 @@ let arPlaced = false;
 let arStopping = false;
 let arOriginal: { parent: THREE.Object3D; pos: THREE.Vector3; quat: THREE.Quaternion; scale: THREE.Vector3 } | null = null;
 let arProjectionBase: THREE.Matrix4 | null = null;
+let arRig: THREE.Group | null = null;
 let arCanvasW = 0;
 let arCanvasH = 0;
 
@@ -1229,6 +1278,15 @@ async function refreshArStatus(): Promise<void> {
     : "No ARCore/WebXR here — Auto uses marker mode. Print the Hiro marker below.";
 }
 
+function arBaseScale(): number {
+  return (0.9 / Math.max(modelSize.y, 0.1)) * Number(arScaleSl.value);
+}
+
+arScaleSl.addEventListener("input", () => {
+  arScaleVal.textContent = Number(arScaleSl.value).toFixed(2).replace(/0$/, "") + "x";
+  if (arActive && arRig) arRig.scale.setScalar(arBaseScale());
+});
+
 function takeModelForAr(): void {
   if (!currentModel) throw new Error("Load a model first");
   arOriginal = {
@@ -1239,8 +1297,19 @@ function takeModelForAr(): void {
   };
   currentModel.position.set(0, 0, 0);
   currentModel.quaternion.identity();
-  currentModel.scale.setScalar(0.9 / Math.max(modelSize.y, 0.1));
-  if (sourceScene) sourceScene.visible = false;
+  currentModel.scale.set(1, 1, 1);
+  /* model and donor (with its props) share one group, so they scale/move/rotate together */
+  const rig = new THREE.Group();
+  rig.add(currentModel);
+  if (sourceScene) {
+    sourceScene.position.set(0, 0, 0);
+    sourceScene.quaternion.identity();
+    sourceScene.scale.set(1, 1, 1);
+    sourceScene.visible = true;
+    rig.add(sourceScene);
+  }
+  rig.scale.setScalar(arBaseScale());
+  arRig = rig;
   scene.background = null;
   renderer.setClearColor(0x000000, 0);
   grid.visible = false;
@@ -1248,6 +1317,14 @@ function takeModelForAr(): void {
 }
 
 function restoreArModel(): void {
+  if (sourceScene) {
+    scene.add(sourceScene);
+    sourceScene.position.set(0, 0, 0);
+    sourceScene.quaternion.identity();
+    sourceScene.scale.set(1, 1, 1);
+  }
+  arRig?.removeFromParent();
+  arRig = null;
   if (currentModel && arOriginal) {
     arOriginal.parent.add(currentModel);
     currentModel.position.copy(arOriginal.pos);
@@ -1291,12 +1368,8 @@ async function startMarkerAr(): Promise<void> {
     }
   });
   const video = source.domElement as HTMLVideoElement;
-  if (!video.videoWidth) {
-    await new Promise<void>((resolve) => {
-      const done = () => resolve();
-      video.addEventListener("loadedmetadata", done, { once: true });
-      setTimeout(done, 1500);
-    });
+  for (let i = 0; i < 80 && !(video.videoWidth && video.videoHeight && video.readyState >= 2); i++) {
+    await new Promise((r) => setTimeout(r, 50));
   }
   video.style.position = "absolute";
   video.style.inset = "0";
@@ -1320,8 +1393,36 @@ async function startMarkerAr(): Promise<void> {
     }
     if (advanced.length) void track.applyConstraints({ advanced } as any).catch(() => {});
   }
+  /* camera_para.dat is 640x480; ar.js rescales fx/fy independently, which stretches non-4:3 (portrait) video. Rebuild with uniform focal for the real size. */
+  let paraUrl = `${import.meta.env.BASE_URL}ar/camera_para.dat`;
+  try {
+    const buf = await (await fetch(paraUrl)).arrayBuffer();
+    if (buf.byteLength >= 136) {
+      const dv = new DataView(buf);
+      const f = (dv.getFloat64(8, false) / dv.getInt32(0, false)) * Math.max(detW, detH);
+      dv.setInt32(0, detW, false);
+      dv.setInt32(4, detH, false);
+      dv.setFloat64(8, f, false);
+      dv.setFloat64(16, 0, false);
+      dv.setFloat64(24, detW / 2, false);
+      dv.setFloat64(32, 0, false);
+      dv.setFloat64(40, 0, false);
+      dv.setFloat64(48, f, false);
+      dv.setFloat64(56, detH / 2, false);
+      if (buf.byteLength >= 168) {
+        /* v5 dist block: k1,k2,p1,p2 (kept), fx,fy,cx,cy,s */
+        dv.setFloat64(136, f, false);
+        dv.setFloat64(144, f, false);
+        dv.setFloat64(152, detW / 2, false);
+        dv.setFloat64(160, detH / 2, false);
+      }
+      paraUrl = URL.createObjectURL(new Blob([buf]));
+    }
+  } catch {
+    /* keep stock params */
+  }
   const context = new mod.ArToolkitContext({
-    cameraParametersUrl: "/ar/camera_para.dat",
+    cameraParametersUrl: paraUrl,
     detectionMode: "mono",
     maxDetectionRate: cfg.rate,
     canvasWidth: detW,
@@ -1347,15 +1448,194 @@ async function startMarkerAr(): Promise<void> {
   arMarkerRoot = root;
   new mod.ArMarkerControls(context, root, {
     type: "pattern",
-    patternUrl: "/ar/patt.hiro",
+    patternUrl: `${import.meta.env.BASE_URL}ar/patt.hiro`,
     size: 1,
     minConfidence: arSens.value === "high" ? 0.45 : arSens.value === "low" ? 0.65 : 0.55,
   });
-  root.add(currentModel);
+  root.add(arRig!);
   arActive = "marker";
   arStatus.textContent = "Marker mode: point the camera at the Hiro marker.";
   btnAr.textContent = "Stop AR";
   document.body.classList.add("ar-active");
+}
+
+/* ---- markerless SLAM through the 8th Wall engine binary (iOS has no WebXR) ---- */
+const isIos = (): boolean => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+let xr8Promise: Promise<any> | null = null;
+let slamCanvas: HTMLCanvasElement | null = null;
+let slamTap: ((ev: PointerEvent) => void) | null = null;
+
+function loadXr8(): Promise<any> {
+  if (xr8Promise) return xr8Promise;
+  xr8Promise = new Promise((resolve, reject) => {
+    if ((window as any).XR8) return resolve((window as any).XR8);
+    const timer = setTimeout(() => {
+      xr8Promise = null;
+      reject(new Error("8th Wall engine failed to load (is /xr8/xr.js served?)"));
+    }, 20000);
+    window.addEventListener(
+      "xrloaded",
+      () => {
+        clearTimeout(timer);
+        resolve((window as any).XR8);
+      },
+      { once: true },
+    );
+    const s = document.createElement("script");
+    s.src = `${import.meta.env.BASE_URL}xr8/xr.js`;
+    s.async = true;
+    s.setAttribute("data-preload-chunks", "slam");
+    s.onerror = () => {
+      clearTimeout(timer);
+      xr8Promise = null;
+      reject(new Error("Could not load /xr8/xr.js"));
+    };
+    document.head.appendChild(s);
+  });
+  return xr8Promise;
+}
+/* warm the engine in the background so Start AR is instant */
+let slamW = 0;
+let slamH = 0;
+setTimeout(() => void loadXr8().catch(() => {}), 1200);
+
+async function startSlamAr(): Promise<void> {
+  if (!currentModel) throw new Error("Load a model first");
+  const XR8 = await loadXr8();
+  takeModelForAr();
+  const cam = document.createElement("canvas");
+  cam.style.cssText = "position:absolute;inset:0;width:100%;height:100%;z-index:0;object-fit:cover";
+  slamW = slamH = 0;
+  viewport.prepend(cam);
+  slamCanvas = cam;
+  const canvas = renderer.domElement;
+  canvas.classList.add("ar-marker-canvas");
+  canvas.style.objectFit = "cover";
+  layoutSlam();
+
+  const anchor = new THREE.Group();
+  anchor.visible = false;
+  scene.add(anchor);
+  arAnchor = anchor;
+  anchor.add(arRig!);
+  arPlaced = false;
+
+  slamTap = (ev: PointerEvent) => {
+    const rect = canvas.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) / rect.width;
+    const y = (ev.clientY - rect.top) / rect.height;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+    let pos: THREE.Vector3 | null = null;
+    try {
+      const hits = XR8.XrController.hitTest(x, y, ["ESTIMATED_SURFACE", "DETECTED_SURFACE", "FEATURE_POINT"]);
+      if (hits && hits.length) pos = new THREE.Vector3(hits[0].position.x, hits[0].position.y, hits[0].position.z);
+    } catch (e) {
+      console.warn("hitTest failed", e);
+    }
+    if (!pos) {
+      /* fallback: ray through the tap onto the floor plane (the session origin sits 1.5 units above it) */
+      const ray = new THREE.Raycaster();
+      ray.setFromCamera(new THREE.Vector2(x * 2 - 1, -(y * 2 - 1)), camera);
+      const hit = ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), new THREE.Vector3());
+      if (hit) pos = hit;
+    }
+    if (pos) {
+      anchor.position.copy(pos);
+      anchor.visible = true;
+      arPlaced = true;
+      arStatus.textContent = "Placed. Tap another spot to move it.";
+    } else {
+      arStatus.textContent = "Aim the camera at the floor or a table, then tap.";
+    }
+  };
+  canvas.addEventListener("pointerup", slamTap);
+
+  XR8.XrController.configure({ disableWorldTracking: false });
+  XR8.clearCameraPipelineModules?.();
+  XR8.addCameraPipelineModules([
+    XR8.GlTextureRenderer.pipelineModule(),
+    XR8.XrController.pipelineModule(),
+    {
+      name: "ba-slam",
+      onStart: () => {
+        camera.position.set(0, 1.5, 0);
+        camera.quaternion.identity();
+        camera.updateMatrixWorld();
+        XR8.XrController.updateCameraProjectionMatrix({ origin: camera.position, facing: camera.quaternion });
+      },
+      onUpdate: ({ processCpuResult }: any) => {
+        /* keep our overlay the same pixel size as 8th Wall's feed canvas so both crop identically (no stretching) */
+        if (cam.width && cam.height && (cam.width !== slamW || cam.height !== slamH)) {
+          slamW = cam.width;
+          slamH = cam.height;
+          renderer.setSize(slamW, slamH, false);
+          renderer.getDrawingBufferSize(outlineU.uRes.value);
+          setOutlinePx();
+        }
+        const r = processCpuResult?.reality;
+        if (!r) return;
+        camera.projectionMatrix.fromArray(r.intrinsics);
+        camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+        camera.position.set(r.position.x, r.position.y, r.position.z);
+        camera.quaternion.set(r.rotation.x, r.rotation.y, r.rotation.z, r.rotation.w);
+        camera.updateMatrixWorld(true);
+      },
+      onCameraStatusChange: ({ status, video }: any) => {
+        if (status === "hasVideo" && video) console.log("[XR8] video", video.videoWidth, video.videoHeight, "canvas", cam.width, cam.height);
+      },
+      onException: (e: unknown) => console.error("8th Wall:", e),
+    },
+  ]);
+  arActive = "slam";
+  document.body.classList.add("ar-active");
+  btnAr.textContent = "Stop AR";
+  arStatus.textContent = "Move the phone slowly, then tap a surface to place the model.";
+  XR8.run({ canvas: cam, allowedDevices: XR8.XrConfig.device().ANY });
+}
+
+/* show the whole camera view (no crop/zoom): a centred box with the sensor's 4:3 aspect, fitted inside the viewport */
+function layoutSlam(): void {
+  if (!slamCanvas) return;
+  const w = viewport.clientWidth;
+  const h = viewport.clientHeight;
+  if (!w || !h) return;
+  const a = h >= w ? 3 / 4 : 4 / 3;
+  const bw = w / h > a ? h * a : w;
+  const bh = w / h > a ? h : w / a;
+  /* XR8 does not size the canvas itself: give it the real backing resolution (CSS size x DPR) */
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pw = Math.round(bw * dpr);
+  const ph = Math.round(bh * dpr);
+  if (slamCanvas.width !== pw || slamCanvas.height !== ph) {
+    slamCanvas.width = pw;
+    slamCanvas.height = ph;
+  }
+  for (const c of [slamCanvas, renderer.domElement]) {
+    c.style.position = "absolute";
+    c.style.inset = "auto";
+    c.style.left = (w - bw) / 2 + "px";
+    c.style.top = (h - bh) / 2 + "px";
+    c.style.width = bw + "px";
+    c.style.height = bh + "px";
+  }
+}
+
+function stopSlam(): void {
+  const XR8 = (window as any).XR8;
+  try {
+    XR8?.stop?.();
+    XR8?.clearCameraPipelineModules?.();
+  } catch {
+    /* ignore */
+  }
+  if (slamTap) renderer.domElement.removeEventListener("pointerup", slamTap);
+  slamTap = null;
+  slamCanvas?.remove();
+  slamCanvas = null;
+  const c = renderer.domElement;
+  c.style.width = c.style.height = c.style.left = c.style.top = c.style.objectFit = c.style.inset = "";
+  slamW = slamH = 0;
+  c.classList.remove("ar-marker-canvas");
 }
 
 async function startWebXr(): Promise<void> {
@@ -1382,7 +1662,7 @@ async function startWebXr(): Promise<void> {
   anchor.visible = false;
   scene.add(anchor);
   arAnchor = anchor;
-  anchor.add(currentModel);
+  anchor.add(arRig!);
 
   const reticle = new THREE.Mesh(
     new THREE.RingGeometry(0.08, 0.11, 32).rotateX(-Math.PI / 2),
@@ -1438,7 +1718,7 @@ function layoutArMedia(): void {
     video.style.height = ch + "px";
     video.style.left = left + "px";
     video.style.top = top + "px";
-    video.style.objectFit = "fill";
+    video.style.objectFit = "cover";
   }
 }
 
@@ -1479,6 +1759,7 @@ async function stopAr(): Promise<void> {
   const kind = arActive;
   arActive = null;
   try {
+    if (kind === "slam") stopSlam();
     if (kind === "webxr" && arSession) {
       try {
         await arSession.end();
@@ -1546,6 +1827,11 @@ btnAr.addEventListener("click", async () => {
     arStatus.textContent = "Load a model first.";
     return;
   }
+  /* iOS only grants motion sensors inside the tap itself, so ask before any await */
+  if (arModeSel.value === "slam" || (arModeSel.value === "auto" && isIos())) {
+    const dm: any = (window as any).DeviceMotionEvent;
+    if (dm && typeof dm.requestPermission === "function") void dm.requestPermission().catch(() => {});
+  }
   btnAr.disabled = true;
   try {
     let mode = arModeSel.value;
@@ -1553,17 +1839,27 @@ btnAr.addEventListener("click", async () => {
       arStatus.textContent = "AR is off.";
       return;
     }
-    if (mode === "auto") mode = (await hasWebXr()) ? "webxr" : "marker";
+    if (mode === "auto") mode = (await hasWebXr()) ? "webxr" : "slam";
     if (mode === "webxr" && !(await hasWebXr())) {
       arStatus.textContent = "ARCore/WebXR unavailable — falling back to marker.";
       mode = "marker";
     }
+    if (mode === "slam") {
+      try {
+        await loadXr8();
+      } catch {
+        arStatus.textContent = "SLAM engine unavailable, using marker.";
+        mode = "marker";
+      }
+    }
     if (mode === "marker") await startMarkerAr();
+    else if (mode === "slam") await startSlamAr();
     else await startWebXr();
   } catch (e) {
     console.error(e);
-    arStatus.textContent = "AR failed: " + ((e as Error).message || "unknown error");
     await stopAr();
+    arStatus.textContent = "AR failed: " + ((e as Error).message || String(e) || "unknown error");
+    openDrawer("controls");
   } finally {
     btnAr.disabled = false;
   }
@@ -1749,7 +2045,7 @@ btnExport.addEventListener("click", async () => {
       blob = await encodeMp4(frames, w, h, fps);
       ext = "mp4";
     }
-    download(blob, "ba-animation-mixer." + ext);
+    download(blob, "ba-motion-swapper." + ext);
     exportProgress.value = 100;
     exportStatus.textContent = "Done";
   } catch (e) {
@@ -1781,6 +2077,9 @@ function resize(): void {
   if (arActive === "marker" && arCanvasW && arCanvasH) {
     renderer.setSize(arCanvasW, arCanvasH, false);
     layoutArMedia();
+  } else if (arActive === "slam") {
+    layoutSlam();
+    if (slamW && slamH) renderer.setSize(slamW, slamH, false);
   } else renderer.setSize(w, h, false);
   renderer.getDrawingBufferSize(outlineU.uRes.value);
   setOutlinePx();
@@ -1794,13 +2093,53 @@ window.addEventListener("orientationchange", () => setTimeout(resize, 100));
 resize();
 
 /* loop */
+/* WASD fly: W/S forward/back, A/D strafe, E/Q up/down, Shift = faster */
+const wasdKeys = new Set<string>();
+const _mvF = new THREE.Vector3();
+const _mvR = new THREE.Vector3();
+const _mvD = new THREE.Vector3();
+window.addEventListener("keydown", (e) => {
+  const t = e.target as HTMLElement | null;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) && (t as HTMLInputElement).type !== "range") return;
+  if (t?.isContentEditable) return;
+  const k = e.key.toLowerCase();
+  if (k === "shift" || (k.length === 1 && "wasdqe".includes(k))) wasdKeys.add(k);
+});
+window.addEventListener("keyup", (e) => wasdKeys.delete(e.key.toLowerCase()));
+window.addEventListener("blur", () => wasdKeys.clear());
+function moveCameraWasd(dt: number): void {
+  if (!wasdKeys.size || (wasdKeys.size === 1 && wasdKeys.has("shift"))) return;
+  camera.getWorldDirection(_mvF);
+  _mvF.normalize();
+  _mvR.crossVectors(_mvF, camera.up);
+  if (_mvR.lengthSq() < 1e-6) _mvR.set(1, 0, 0);
+  _mvR.normalize();
+  _mvD.set(0, 0, 0);
+  if (wasdKeys.has("w")) _mvD.add(_mvF);
+  if (wasdKeys.has("s")) _mvD.sub(_mvF);
+  if (wasdKeys.has("d")) _mvD.add(_mvR);
+  if (wasdKeys.has("a")) _mvD.sub(_mvR);
+  if (wasdKeys.has("e")) _mvD.y += 1;
+  if (wasdKeys.has("q")) _mvD.y -= 1;
+  if (_mvD.lengthSq() === 0) return;
+  const dist = camera.position.distanceTo(controls.target);
+  const speed = Math.max(0.5, dist) * 1.0 * (wasdKeys.has("shift") ? 3 : 1);
+  _mvD.normalize().multiplyScalar(speed * dt);
+  camera.position.add(_mvD);
+  controls.target.add(_mvD);
+}
+
 const clock = new THREE.Clock();
 let acc = 0;
 let frames = 0;
 function animate(): void {
   const dt = clock.getDelta();
   stepMixer(dt);
-  if (!arActive) controls.update();
+  if (!arActive) {
+    moveCameraWasd(dt);
+    controls.update();
+  }
   updateArFrame();
   if (currentAction && !scrubDragging) {
     const d = currentAction.getClip().duration;

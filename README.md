@@ -1,6 +1,6 @@
-# BA Animation Mixer
+# BA Motion Swapper
 
-A browser-based Blue Archive animation mixer with motion swapping, the MX toon shader, mobile controls, animated exports, and AR playback.
+A browser-based Blue Archive motion swapper with motion swapping, the MX toon shader, mobile controls, animated exports, and AR playback.
 
 ## Features
 
@@ -106,3 +106,7 @@ The BlackBerry KEY2 is not ARCore-certified, so **Auto** selects marker mode on 
 - Camera and WebXR require HTTPS. The development server uses a self-signed certificate.
 - High marker sensitivity increases CPU and camera resolution, which can lower the frame rate on older phones.
 - The app has no backend. Model files are fetched directly from the public catalog.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The 8th Wall engine binary is installed from npm under its own license.

@@ -1,14 +1,16 @@
 {
-  "name": "ba-animation-mixer",
+  "name": "ba-motion-swapper",
   "private": true,
   "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "postinstall": "node -e \"require('fs').cpSync('node_modules/@8thwall/engine-binary/dist','public/xr8',{recursive:true})\""
   },
   "dependencies": {
+    "@8thwall/engine-binary": "^1.0.0",
     "@ar-js-org/ar.js": "^3.4.8",
     "gifenc": "^1.0.3",
     "mp4-muxer": "^5.2.2",
