@@ -140,7 +140,7 @@ function renderProps(): void {
     cb.addEventListener("change", () => {
       p.off = !cb.checked;
       const clip = currentAction?.getClip();
-      p.obj.visible = !p.off && (!clip || propVisibleInClip(p, clip));
+      p.obj.visible = !p.off && (!clip || propVisibleInClip(p.obj, clip));
     });
     const sp = document.createElement("span");
     sp.textContent = p.obj.name;
@@ -536,6 +536,7 @@ function playClip(index: number): void {
   wantedClip = src.name;
   syncVariants(src);
   syncDonorProps(src);
+  syncTargetEquip(src);
   if (swap) {
     if (!donorMixer) return;
     const action = donorMixer.clipAction(src);
@@ -1126,19 +1127,20 @@ function clipUsesGear(clip: THREE.AnimationClip): boolean {
   return clip.tracks.some((t) => /machine.*\.scale$/i.test(t.name) && t.values.some((v) => Math.abs(v) > 0.01));
 }
 /* donor props only show when the clip actually drives their bones (the game hides gear by scaling it to 0) */
-function propVisibleInClip(p: Prop, clip: THREE.AnimationClip): boolean {
+const GEAR_HIDDEN_SCALE = 0.05;
+function propVisibleInClip(obj: THREE.Object3D, clip: THREE.AnimationClip, root: THREE.Object3D | null = sourceScene): boolean {
   const names = new Set<string>();
-  for (let o: THREE.Object3D | null = p.obj; o && o !== sourceScene; o = o.parent) names.add(o.name);
-  const sk = p.obj as THREE.SkinnedMesh;
+  for (let o: THREE.Object3D | null = obj; o && o !== root; o = o.parent) names.add(o.name);
+  const sk = obj as THREE.SkinnedMesh;
   if (sk.isSkinnedMesh) for (const b of sk.skeleton.bones) names.add(b.name);
   const tr = clip.tracks.filter((t) => names.has(THREE.PropertyBinding.parseTrackName(t.name).nodeName));
   if (!tr.length) return !/^cafe/i.test(clip.name);
   const sc = tr.filter((t) => /\.scale$/.test(t.name));
-  return !(sc.length && sc.every((t) => t.values.every((v) => Math.abs(v) < 0.01)));
+  return !(sc.length && sc.every((t) => t.values.every((v) => Math.abs(v) < GEAR_HIDDEN_SCALE)));
 }
 
 function syncDonorProps(clip: THREE.AnimationClip): void {
-  for (const p of donorProps) p.obj.visible = !p.off && propVisibleInClip(p, clip);
+  for (const p of donorProps) p.obj.visible = !p.off && propVisibleInClip(p.obj, clip);
   /* props (car etc.) travel unscaled in donor space, so the target's hips must travel 1:1 to stay on them */
   if (swap) swap.travelRatio = donorProps.some((p) => p.obj.visible && /car|vehicle|bike|scooter/i.test(p.obj.name)) ? 1 : undefined;
 }
@@ -1164,8 +1166,8 @@ function syncVariants(clip: THREE.AnimationClip): void {
 }
 
 /* the target's own props are hidden while another model's animation drives it */
-function syncTargetEquip(): void {
-  for (const o of targetEquip) o.visible = !swap;
+function syncTargetEquip(clip: THREE.AnimationClip | undefined = currentAction?.getClip()): void {
+  for (const o of targetEquip) o.visible = !swap && (!clip || propVisibleInClip(o, clip, currentModel));
 }
 
 /* ui wiring */
