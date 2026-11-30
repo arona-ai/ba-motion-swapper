@@ -414,7 +414,6 @@ function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationC
 
   mixer = new THREE.AnimationMixer(model);
   ownClips = gltf.animations;
-  sanitizeQuaternionTracks(ownClips);
   clipCache.set(file, ownClips);
 
   wantedClip = keepClip;
@@ -523,29 +522,6 @@ function buildBorrowedMouths(): void {
   setLook();
 }
 
-function sanitizeQuaternionTracks(clips: THREE.AnimationClip[]): void {
-  for (const clip of clips) {
-    for (const track of clip.tracks) {
-      if (!/\.quaternion$/.test(track.name)) continue;
-      const v = track.values;
-      for (let i = 0; i < v.length; i += 4) {
-        const len = Math.hypot(v[i], v[i + 1], v[i + 2], v[i + 3]);
-        if (!isFinite(len) || len < 1e-6) {
-          v[i] = 0;
-          v[i + 1] = 0;
-          v[i + 2] = 0;
-          v[i + 3] = 1;
-        } else {
-          v[i] /= len;
-          v[i + 1] /= len;
-          v[i + 2] /= len;
-          v[i + 3] /= len;
-        }
-      }
-    }
-  }
-}
-
 function playIdle(): void {
   if (!mixer || !targetRig || !swap) return;
   mixer.stopAllAction();
@@ -621,7 +597,6 @@ function loadClipsForFile(file: string): void {
       resetBodyMorphs(sourceScene);
       donorRig = captureRig(gltf.scene);
       donorClips = gltf.animations;
-      sanitizeQuaternionTracks(donorClips);
       donorMixer = new THREE.AnimationMixer(gltf.scene);
       (arActive && arRig ? arRig : scene).add(gltf.scene);
       donorMouths.clear();
