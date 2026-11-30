@@ -30,8 +30,6 @@ export interface SwapEntry {
   basis?: THREE.Matrix3;
   hips?: boolean;
   eye?: boolean;
-  /* donor bone is only a control (barely skins its own mesh), so keep the target bone at rest instead of copying it */
-  hold?: boolean;
   /* un-driven cloth/hair root attached to a driven bone: hangs down under gravity instead of rigidly following big tilts */
   hang?: { parentRest: THREE.Quaternion };
 }
@@ -184,16 +182,12 @@ export function buildSwap(target: Rig, donor: Rig): Swap {
     if (b === target.hips && sHips) {
       e.hips = true;
     } else if (tHead && sHead && EYE.test(norm(b.name))) {
-      /* Some rigs (Hoshino) animate "eye_L"/"eye_R" as control bones that barely deform the eye mesh — the visible
-         eye is skinned to "Xtra_eye". Copying those control tracks onto a rig whose eye mesh really is weighted to
-         eye_L drags the lashes down the face on blink frames, so pin the target bone instead. */
-      if (!donor.heavy.has(src.name)) {
-        e.hold = true;
-      } else {
-        const side = /eyed?l/.test(norm(b.name)) ? "l" : "r";
-        e.basis = positionBasis(tr, sr, tHead.w, sHead.w, eyeScale[side]);
-        e.eye = true;
-      }
+      const side = /eyed?l/.test(norm(b.name)) ? "l" : "r";
+      e.basis = positionBasis(tr, sr, tHead.w, sHead.w, eyeScale[side]);
+      /* Some rigs (Hoshino) drive "eye_L"/"eye_R" as control bones that barely skin the visible eye, which is
+         instead bound to "Xtra_eye". Their tracks have a huge, jerky range (down to -0.53) that drags other
+         models' lashes onto the cheek, so map only the rest->0 part (the actual blink) and drop the overshoot. */
+      if (!donor.heavy.has(src.name)) e.eye = true;
     } else if (tHips && sHips && isUnder(b, target.hips!) && isUnder(src, donor.hips!)) {
       e.basis = positionBasis(tr, sr, tHips.w, sHips.w, new THREE.Vector3(ratio, ratio, ratio));
     }
@@ -202,8 +196,6 @@ export function buildSwap(target: Rig, donor: Rig): Swap {
   return { target, donor, ratio, entries };
 }
 
-const EYE_DOWN_MAX = 0.045;
-const EYE_UP_MAX = 0.05;
 const _q = new THREE.Quaternion();
 const _v = new THREE.Vector3();
 const _w = new THREE.Vector3();
@@ -227,13 +219,6 @@ export function applySwap(swap: Swap): void {
     if (!parentWQ) {
       parentWQ = tRootQInv.clone().multiply(t.parent!.getWorldQuaternion(new THREE.Quaternion()));
       wq.set(t.parent!, parentWQ);
-    }
-    if (e.hold) {
-      t.position.copy(e.tr.p);
-      t.quaternion.copy(e.tr.q);
-      t.scale.copy(e.tr.s);
-      wq.set(t, parentWQ.clone().multiply(t.quaternion));
-      continue;
     }
     if (!e.src || !e.delta) {
       const follow = _fol.copy(parentWQ).multiply(t.quaternion);
@@ -278,9 +263,11 @@ export function applySwap(swap: Swap): void {
     } else if (e.basis) {
       t.position.copy(_v.copy(e.src.position).sub(e.sr!.p).applyMatrix3(e.basis)).add(e.tr.p);
       if (e.eye) {
-        /* a closed eye slides down the face by ~0.03-0.045; some clips (Hoshino's cafe ones) go 0.09+ (and spike far past
-           that on blink frames), which lands the eyes on other models' cheeks, so limit the travel along the face's up axis */
-        t.position.x = e.tr.p.x + THREE.MathUtils.clamp(t.position.x - e.tr.p.x, -EYE_DOWN_MAX, EYE_UP_MAX);
+        /* Blink travel is mapped by openness ratio instead of raw offsets: some rigs (Hoshino) drive "eye_L"/"eye_R"
+           as control bones with a huge, jerky range (down to -0.53) that lands on other models' cheeks, but the
+           rest->0 part is the actual blink and must still come through. */
+        const r = Math.abs(e.sr!.p.x) > 1e-4 ? e.src.position.x / e.sr!.p.x : 1;
+        t.position.x = e.tr.p.x * THREE.MathUtils.clamp(r, 0, 1);
       }
     } else {
       t.position.copy(e.tr.p);
