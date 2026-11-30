@@ -361,11 +361,35 @@ function updateMouthVis(): void {
   }
   for (const m of targetMouths) m.visible = (m.morphTargetInfluences?.[0] ?? 0) < 0.5;
 }
-/* glTF node weights default some body meshes to morph=1, deforming them into spikes; only Mouth_* morphs are meaningful */
-function resetBodyMorphs(root: THREE.Object3D): void {
+/* Some models (e.g. Kisaki's gloves) are authored as a morph at weight 1 that also collapses hidden skin-hand geometry to a point.
+   Those collapsed triangles keep different finger weights, so animation tears them into spikes. Drop the zero-area triangles. */
+function trimDegenerateMorphTriangles(root: THREE.Object3D): void {
   root.traverse((o) => {
-    const m = o as THREE.Mesh;
-    if (m.isMesh && !/^Mouth_/i.test(m.name) && m.morphTargetInfluences) m.morphTargetInfluences.fill(0);
+    const mesh = o as THREE.SkinnedMesh;
+    if (!mesh.isSkinnedMesh || /^Mouth_/i.test(mesh.name)) return;
+    const g = mesh.geometry;
+    const morph = g.morphAttributes.position?.[0];
+    if (!morph || !g.index) return;
+    const inf = mesh.morphTargetInfluences?.[0] ?? 0;
+    if (inf <= 0.0001) return;
+    const pos = g.attributes.position;
+    const n = pos.count;
+    const mx = new Float32Array(n), my = new Float32Array(n), mz = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      mx[i] = pos.getX(i) + morph.getX(i) * inf;
+      my[i] = pos.getY(i) + morph.getY(i) * inf;
+      mz[i] = pos.getZ(i) + morph.getZ(i) * inf;
+    }
+    const src = g.index.array;
+    const keep: number[] = [];
+    for (let k = 0; k < src.length; k += 3) {
+      const a = src[k], b = src[k + 1], c = src[k + 2];
+      const ab = (mx[a] - mx[b]) ** 2 + (my[a] - my[b]) ** 2 + (mz[a] - mz[b]) ** 2;
+      const bc = (mx[b] - mx[c]) ** 2 + (my[b] - my[c]) ** 2 + (mz[b] - mz[c]) ** 2;
+      const ca = (mx[c] - mx[a]) ** 2 + (my[c] - my[a]) ** 2 + (mz[c] - mz[a]) ** 2;
+      if (Math.max(ab, bc, ca) > 1e-8) keep.push(a, b, c);
+    }
+    g.setIndex(keep);
   });
 }
 function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationClip[] }, file: string): void {
@@ -390,7 +414,7 @@ function onTargetLoaded(gltf: { scene: THREE.Group; animations: THREE.AnimationC
   model.traverse((o) => {
     if ((o as THREE.Mesh).isMesh && /^Mouth_/i.test(o.name)) targetMouths.push(o as THREE.Mesh);
   });
-  resetBodyMorphs(model);
+  trimDegenerateMorphTriangles(model);
   scene.add(model);
   placeholder.removeFromParent();
   placeholder.geometry.dispose();
@@ -594,7 +618,7 @@ function loadClipsForFile(file: string): void {
     (gltf) => {
       resetSource();
       sourceScene = gltf.scene;
-      resetBodyMorphs(sourceScene);
+      trimDegenerateMorphTriangles(sourceScene);
       donorRig = captureRig(gltf.scene);
       donorClips = gltf.animations;
       donorMixer = new THREE.AnimationMixer(gltf.scene);
