@@ -196,6 +196,9 @@ export function buildSwap(target: Rig, donor: Rig): Swap {
   return { target, donor, ratio, entries };
 }
 
+/* BA rigs blink by pulling eye_L/eye_R down to ~0.683 of their rest offset (constant across clips/models),
+   so weak control-bone donors are mapped into that range instead of all the way to 0 (which puts lashes on the cheek). */
+const EYE_CLOSED = 0.683;
 const _q = new THREE.Quaternion();
 const _v = new THREE.Vector3();
 const _w = new THREE.Vector3();
@@ -263,11 +266,9 @@ export function applySwap(swap: Swap): void {
     } else if (e.basis) {
       t.position.copy(_v.copy(e.src.position).sub(e.sr!.p).applyMatrix3(e.basis)).add(e.tr.p);
       if (e.eye) {
-        /* Blink travel is mapped by openness ratio instead of raw offsets: some rigs (Hoshino) drive "eye_L"/"eye_R"
-           as control bones with a huge, jerky range (down to -0.53) that lands on other models' cheeks, but the
-           rest->0 part is the actual blink and must still come through. */
         const r = Math.abs(e.sr!.p.x) > 1e-4 ? e.src.position.x / e.sr!.p.x : 1;
-        t.position.x = e.tr.p.x * THREE.MathUtils.clamp(r, 0, 1);
+        const open = THREE.MathUtils.clamp(r, 0, 1);
+        t.position.x = e.tr.p.x * (EYE_CLOSED + (1 - EYE_CLOSED) * open);
       }
     } else {
       t.position.copy(e.tr.p);
