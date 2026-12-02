@@ -2404,7 +2404,7 @@ window.addEventListener("orientationchange", () => setTimeout(resize, 100));
 resize();
 
 /* loop */
-/* WASD fly: W/S forward/back, A/D strafe, E/Q up/down, Shift = faster */
+/* WASD fly: W/S forward/back, A/D strafe, Space/E up, Shift/Q down */
 const wasdKeys = new Set<string>();
 const _mvF = new THREE.Vector3();
 const _mvR = new THREE.Vector3();
@@ -2415,12 +2415,18 @@ window.addEventListener("keydown", (e) => {
   if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) && (t as HTMLInputElement).type !== "range") return;
   if (t?.isContentEditable) return;
   const k = e.key.toLowerCase();
-  if (k === "shift" || (k.length === 1 && "wasdqe".includes(k))) wasdKeys.add(k);
+  if (k === "shift" || (k.length === 1 && "wasdqe ".includes(k))) {
+    wasdKeys.add(k);
+    if (k === " ") e.preventDefault(); /* no page scroll / no button click */
+  }
 });
-window.addEventListener("keyup", (e) => wasdKeys.delete(e.key.toLowerCase()));
+window.addEventListener("keyup", (e) => {
+  if (e.key === " " && wasdKeys.has(" ")) e.preventDefault();
+  wasdKeys.delete(e.key.toLowerCase());
+});
 window.addEventListener("blur", () => wasdKeys.clear());
 function moveCameraWasd(dt: number): void {
-  if (!wasdKeys.size || (wasdKeys.size === 1 && wasdKeys.has("shift"))) return;
+  if (!wasdKeys.size) return;
   camera.getWorldDirection(_mvF);
   _mvF.normalize();
   _mvR.crossVectors(_mvF, camera.up);
@@ -2431,11 +2437,11 @@ function moveCameraWasd(dt: number): void {
   if (wasdKeys.has("s")) _mvD.sub(_mvF);
   if (wasdKeys.has("d")) _mvD.add(_mvR);
   if (wasdKeys.has("a")) _mvD.sub(_mvR);
-  if (wasdKeys.has("e")) _mvD.y += 1;
-  if (wasdKeys.has("q")) _mvD.y -= 1;
+  if (wasdKeys.has("e") || wasdKeys.has(" ")) _mvD.y += 1;
+  if (wasdKeys.has("q") || wasdKeys.has("shift")) _mvD.y -= 1;
   if (_mvD.lengthSq() === 0) return;
   const dist = camera.position.distanceTo(controls.target);
-  const speed = Math.max(0.5, dist) * 1.0 * (wasdKeys.has("shift") ? 3 : 1);
+  const speed = Math.max(0.5, dist) * 1.0;
   _mvD.normalize().multiplyScalar(speed * dt);
   camera.position.add(_mvD);
   controls.target.add(_mvD);
