@@ -230,7 +230,6 @@ body {
 .combo-btn:hover,
 .combo-btn:focus {
   border-color: var(--accent);
-  outline: none;
 }
 .combo-pop {
   position: absolute;
@@ -296,7 +295,6 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   font-size: 13px;
-  outline: none;
 }
 .search:focus {
   border-color: var(--accent);
@@ -696,7 +694,6 @@ input[type="number"] {
   padding: 6px 8px;
   font-size: 13px;
   font-family: ui-monospace, monospace;
-  outline: none;
 }
 input[type="number"]:focus {
   border-color: var(--accent);
@@ -708,7 +705,6 @@ select {
   border-radius: var(--radius);
   padding: 6px 8px;
   font-size: 13px;
-  outline: none;
 }
 select:focus {
   border-color: var(--accent);
@@ -719,7 +715,6 @@ input[type="range"] {
   height: 4px;
   border-radius: 3px;
   background: var(--border);
-  outline: none;
 }
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
@@ -1050,5 +1045,28 @@ input[type="color"] {
   .check input {
     width: 20px;
     height: 20px;
+  }
+}
+
+/* ---------- Focus ---------- */
+
+.combo-btn:focus-visible,
+.search:focus-visible,
+input[type="number"]:focus-visible,
+select:focus-visible,
+input[type="range"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ---------- Reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
